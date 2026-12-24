@@ -12,6 +12,7 @@ boxes and segments them. ``SpeciesNetSAMHQWrapper`` is kept as an alias of
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -720,14 +721,16 @@ class OnnxSamPredictor:
             feed["has_mask_input"] = np.zeros((batch,), dtype=np.float32)
 
         # Old exports often accept (2,), newer exports require (G,2).
-        orig_rank = self._decoder_input_rank("orig_im_size")
-        if orig_rank == 1:
-            feed["orig_im_size"] = np.array([orig_h, orig_w], dtype=np.float32)
-        else:
-            feed["orig_im_size"] = np.tile(
-                np.array([[orig_h, orig_w]], dtype=np.float32),
-                (batch, 1),
-            )
+        # CoreML low-res decoder drops orig_im_size (upscaling runs in OpenCV).
+        if "orig_im_size" in self._decoder_input_shapes:
+            orig_rank = self._decoder_input_rank("orig_im_size")
+            if orig_rank == 1:
+                feed["orig_im_size"] = np.array([orig_h, orig_w], dtype=np.float32)
+            else:
+                feed["orig_im_size"] = np.tile(
+                    np.array([[orig_h, orig_w]], dtype=np.float32),
+                    (batch, 1),
+                )
 
         # New decoder export requires resized (pre-pad) H,W for each prompt group.
         if self._decoder_requires_padded_im_size:
@@ -759,19 +762,11 @@ class OnnxSamPredictor:
             return (h, w)
         return None
 
-    def encode(self, img_np: np.ndarray) -> tuple:
-        """
-        Encode an image to SAM embeddings. Called once per image; reuse
-        the returned embeddings for all per-detection decode_box() calls.
+    def prepare_input(self, img_np: np.ndarray) -> tuple:
+        """Stateless CPU preprocessing for SAM-HQ encoder (resize/pad/NCHW float32).
 
-        The ONNX encoder normalizes internally, so input must be float32
-        in [0, 255] — do NOT pre-normalize.
-
-        Args:
-            img_np: uint8 HxWxC RGB numpy array.
-
-        Returns:
-            (image_embeddings, interm_embeddings, resized_hw, original_hw)
+        Safe to run off the main thread while another stage runs on GPU/ANE.
+        Returns ``(img_tensor, resized_hw, original_hw)``.
         """
         orig_h, orig_w = img_np.shape[:2]
         fixed_hw = self._encoder_fixed_hw()
@@ -791,9 +786,30 @@ class OnnxSamPredictor:
             pad_w = self._IMG_SIZE - resized_w
             img = np.pad(img, ((0, pad_h), (0, pad_w), (0, 0)))  # HxWx3
             img = img.transpose(2, 0, 1)[np.newaxis]             # [1, 3, 1024, 1024]
+        return img, (resized_h, resized_w), (orig_h, orig_w)
+
+    def encode(self, img_np: np.ndarray, *, prepared_input: Optional[tuple] = None) -> tuple:
+        """
+        Encode an image to SAM embeddings. Called once per image; reuse
+        the returned embeddings for all per-detection decode_box() calls.
+
+        The ONNX encoder normalizes internally, so input must be float32
+        in [0, 255] — do NOT pre-normalize.
+
+        Args:
+            img_np: uint8 HxWxC RGB numpy array.
+            prepared_input: Optional precomputed tuple from ``prepare_input(img_np)``.
+
+        Returns:
+            (image_embeddings, interm_embeddings, resized_hw, original_hw)
+        """
+        if prepared_input is not None:
+            img, resized_hw, orig_hw = prepared_input
+        else:
+            img, resized_hw, orig_hw = self.prepare_input(img_np)
 
         image_embeddings, interm_embeddings = self._enc_session.run(None, {"input_image": img})
-        return image_embeddings, interm_embeddings, (resized_h, resized_w), (orig_h, orig_w)
+        return image_embeddings, interm_embeddings, resized_hw, orig_hw
 
     def decode_box(
         self,
@@ -835,9 +851,20 @@ class OnnxSamPredictor:
             resized_hw=resized_hw,
             original_hw=original_hw,
         )
-        masks_out, iou_out, _ = self._dec_session.run(None, feed)
+        outs = self._dec_session.run(None, feed)
+        if len(outs) == 2:
+            # Low-res CoreML decoder: (iou_predictions [1,1], low_res_masks [1,1,256,256]).
+            # Reconstruct full-resolution mask via bilinear unpad+upscale (1.000 IoU vs ORT).
+            iou_out, low_res = outs
+            lr = low_res[0, 0]
+            m_full = cv2.resize(lr, (self._IMG_SIZE, self._IMG_SIZE), interpolation=cv2.INTER_LINEAR)
+            m_unpad = m_full[:resized_h, :resized_w]
+            mask = cv2.resize(m_unpad, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR) > 0.0
+            iou = float(iou_out[0, 0])
+            return mask, iou
+        masks_out, iou_out, _ = outs
         mask = masks_out[0, 0] > 0.0
-        iou  = float(iou_out[0, 0])
+        iou = float(iou_out[0, 0])
         return mask, iou
 
     def decode_boxes(
@@ -930,6 +957,8 @@ class DetectorSAMHQWrapper:
         self.predictor: Optional[OnnxSamPredictor] = None
         self.detector: Optional[Any] = None
         self._status_cb = status_cb
+        self._detector_lock = threading.RLock()
+        self._aux_lock = threading.RLock()
         self._coord = ProviderCoordinator(
             user_gpu_enabled=self.use_gpu,
             cfg=resilience_cfg or ResilienceConfig(),
@@ -995,6 +1024,32 @@ class DetectorSAMHQWrapper:
                 raise
         debug(f"[DetectorSAMHQ] SAM-HQ            : {self.predictor.device}")
 
+    def _get_detector_lock(self) -> threading.RLock:
+        lock = getattr(self, "_detector_lock", None)
+        if lock is None:
+            lock = self._detector_lock = threading.RLock()
+        return lock
+
+    def _get_aux_lock(self) -> threading.RLock:
+        lock = getattr(self, "_aux_lock", None)
+        if lock is None:
+            lock = self._aux_lock = threading.RLock()
+        return lock
+
+    def prepare_detector_input(self, image_data: np.ndarray):
+        """Stateless detector preprocessing safe to run on decode worker threads."""
+        det = self.detector
+        if det is None:
+            return None
+        return det.preprocess(Image.fromarray(image_data))
+
+    def prepare_sam_input(self, image_data: np.ndarray):
+        """Stateless SAM encoder preprocessing safe to run on Stage A worker thread."""
+        pred = self.predictor
+        if pred is None or not hasattr(pred, "prepare_input"):
+            return None
+        return pred.prepare_input(image_data)
+
     def recreate_sessions(self, target_use_gpu: bool) -> None:
         """Rebuild every ONNX session registered with the coordinator on its
         current provider. Called by ``ProviderCoordinator`` when demoting
@@ -1005,8 +1060,12 @@ class DetectorSAMHQWrapper:
         (BioCLIP, SigLIP, legacy quality) — they all share the same coord, so
         no session is left behind on a dead provider.
         """
-        self.use_gpu = bool(target_use_gpu)
-        self._coord.recreate_all()
+        # Acquire both locks in fixed order so neither Stage A detector nor
+        # background SigLIP can run while sessions are being rebuilt.
+        with self._get_detector_lock():
+            with self._get_aux_lock():
+                self.use_gpu = bool(target_use_gpu)
+                self._coord.recreate_all()
 
     def update_status_cb(self, status_cb: Optional[Callable[[str], None]]) -> None:
         """Rebind the coordinator's status callback when a wrapper is reused
@@ -1024,6 +1083,7 @@ class DetectorSAMHQWrapper:
         wildlife_enabled: bool = True,
         threshold: float = 0.75,
         mask_threshold: float = 0.5,
+        detector_input: Any = None,
     ):
         """Run MegaDetector + SAM-HQ with provider-resilience retry.
 
@@ -1045,6 +1105,50 @@ class DetectorSAMHQWrapper:
                     wildlife_enabled=wildlife_enabled,
                     threshold=threshold,
                     mask_threshold=mask_threshold,
+                    detector_input=detector_input,
+                )
+                self._coord.on_run_success()
+                return result
+            except Exception as e:
+                last_exc = e
+                if attempt + 1 >= self._coord.cfg.max_attempts_per_image:
+                    raise
+                action = self._coord.on_run_failure(e)
+                if action != FailureAction.RECREATE_AND_RETRY:
+                    raise
+                try:
+                    self.recreate_sessions(target_use_gpu=False)
+                except Exception as recreate_err:
+                    raise last_exc from recreate_err
+        if last_exc is not None:
+            raise last_exc
+        return [], [], [], []
+
+    def segment_with_resilience(
+        self,
+        image_data: np.ndarray,
+        image_path: str | Path,
+        animal_dets: list[dict[str, Any]],
+        *,
+        prepared_sam_input: Optional[tuple] = None,
+        wildlife_enabled: bool = True,
+        threshold: float = 0.75,
+        mask_threshold: float = 0.5,
+    ):
+        """Run Stage B (SAM-HQ segmentation) for pre-detected animal boxes with
+        the same provider-resilience retry policy as ``get_prediction``."""
+        _ = (image_path, wildlife_enabled, threshold, mask_threshold)
+        if not animal_dets:
+            self._coord.on_run_success()
+            return [], [], [], []
+
+        last_exc: Optional[BaseException] = None
+        for attempt in range(self._coord.cfg.max_attempts_per_image):
+            try:
+                result = self.segment_animals(
+                    image_data,
+                    animal_dets,
+                    prepared_sam_input=prepared_sam_input if attempt == 0 else None,
                 )
                 self._coord.on_run_success()
                 return result
@@ -1084,28 +1188,22 @@ class DetectorSAMHQWrapper:
             raise last_exc
         return None
 
-    def _get_prediction_inner(
+    def detect_animals(
         self,
         image_data: np.ndarray,
         image_path: str | Path,
         *,
-        wildlife_enabled: bool = True,
         threshold: float = 0.75,
-        mask_threshold: float = 0.5,
-    ):
-        """Body of ``get_prediction``. Single attempt, no retry."""
-        _ = mask_threshold  # SAM-HQ ignores the old Mask R-CNN pixel threshold; UI keeps the knob.
-        _ = wildlife_enabled  # routing happens in the pipeline from the BioCLIP embedding
-
+        detector_input: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Stage A: run MegaDetector and return filtered/capped animal proposals."""
         self._ensure_detector()
-        self._ensure_sam()
-
         fp = str(Path(image_path).resolve())
-        h, w = image_data.shape[:2]
-        img_pil = Image.fromarray(image_data)
-
-        detector_input = self.detector.preprocess(img_pil)
-        det_result = self.detector.predict(fp, detector_input)
+        if detector_input is None:
+            img_pil = Image.fromarray(image_data)
+            detector_input = self.detector.preprocess(img_pil)
+        with self._get_detector_lock():
+            det_result = self.detector.predict(fp, detector_input)
         detections = det_result.get("detections", []) or []
 
         detector_threshold = float(threshold)
@@ -1129,10 +1227,30 @@ class DetectorSAMHQWrapper:
             f"  (detector_threshold={detector_threshold:.2f}, total proposals={len(detections)}"
             f"{f', pre-NMS dropped {pre_nms_dropped}' if pre_nms_dropped else ''})"
         )
+        return animal_dets
+
+    def segment_animals(
+        self,
+        image_data: np.ndarray,
+        animal_dets: list[dict[str, Any]],
+        *,
+        prepared_sam_input: Optional[tuple] = None,
+    ):
+        """Stage B: run SAM-HQ encoder + decoder + overlap filter on animal proposals."""
+        self._ensure_sam()
         if not animal_dets or self.predictor is None:
             return [], [], [], []
 
-        image_embeddings, interm_embeddings, resized_hw, original_hw = self.predictor.encode(image_data)
+        h, w = image_data.shape[:2]
+        if prepared_sam_input is not None:
+            try:
+                image_embeddings, interm_embeddings, resized_hw, original_hw = self.predictor.encode(
+                    image_data, prepared_input=prepared_sam_input
+                )
+            except TypeError:
+                image_embeddings, interm_embeddings, resized_hw, original_hw = self.predictor.encode(image_data)
+        else:
+            image_embeddings, interm_embeddings, resized_hw, original_hw = self.predictor.encode(image_data)
 
         candidates: list[dict[str, Any]] = []
         for det in animal_dets:
@@ -1183,6 +1301,33 @@ class DetectorSAMHQWrapper:
             )
         return result
 
+    def _get_prediction_inner(
+        self,
+        image_data: np.ndarray,
+        image_path: str | Path,
+        *,
+        wildlife_enabled: bool = True,
+        threshold: float = 0.75,
+        mask_threshold: float = 0.5,
+        detector_input: Any = None,
+    ):
+        """Body of ``get_prediction``. Single attempt, no retry."""
+        _ = mask_threshold  # SAM-HQ ignores the old Mask R-CNN pixel threshold; UI keeps the knob.
+        _ = wildlife_enabled  # routing happens in the pipeline from the BioCLIP embedding
+
+        self._ensure_detector()
+        self._ensure_sam()
+
+        animal_dets = self.detect_animals(
+            image_data,
+            image_path,
+            threshold=threshold,
+            detector_input=detector_input,
+        )
+        if not animal_dets or self.predictor is None:
+            return [], [], [], []
+        return self.segment_animals(image_data, animal_dets)
+
     # --- Geometry helpers for square crops and species bbox ---
 
     @staticmethod
@@ -1197,12 +1342,12 @@ class DetectorSAMHQWrapper:
         return (x_min + x_max) / 2
 
     def _get_bounding_box(self, mask):
-        # Compute marginal sums once (two O(N) passes) instead of materialising
-        # all nonzero coordinates with np.where (allocates ~19 MB for a 30% mask).
-        # Also caches mask_sum in the bisection closure, avoiding repeated full-image
-        # scans (was 8+ np.sum(mask) calls, each ~5-10 ms on a 12 MP mask).
-        cols_sum = mask.sum(axis=0, dtype=np.int64)   # (W,)
-        rows_sum = mask.sum(axis=1, dtype=np.int64)   # (H,)
+        # Compute marginal sums once using OpenCV SIMD reduce (much faster than
+        # NumPy boolean reductions on 24–45 MP masks) and use cv2.countNonZero
+        # inside the bisection closure for exact integer counts.
+        mask_u8 = np.ascontiguousarray(mask, dtype=np.uint8)
+        cols_sum = cv2.reduce(mask_u8, 0, cv2.REDUCE_SUM, dtype=cv2.CV_32S)[0].astype(np.int64)
+        rows_sum = cv2.reduce(mask_u8, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S)[:, 0].astype(np.int64)
         mask_sum = int(cols_sum.sum())
         if mask_sum == 0:
             h, w = mask.shape[:2]
@@ -1216,7 +1361,7 @@ class DetectorSAMHQWrapper:
             x_max2 = min(mask.shape[1], int(center_of_mass[0] + S / 2))
             y_min2 = max(0, int(center_of_mass[1] - S / 2))
             y_max2 = min(mask.shape[0], int(center_of_mass[1] + S / 2))
-            return int(mask[y_min2:y_max2, x_min2:x_max2].sum()) / mask_sum  # cached
+            return int(cv2.countNonZero(mask_u8[y_min2:y_max2, x_min2:x_max2])) / mask_sum
 
         S = self._fsolve(lambda S: fraction_inside(center, S) - 0.8, 10, 3000)
         S = int(S * 1 / 0.5)
@@ -1242,8 +1387,9 @@ class DetectorSAMHQWrapper:
         y_max = int(center[1] + s_new / 2)
         return x_min, x_max, y_min, y_max
 
-    def get_square_crop(self, mask, img, resize=True):
-        bbox = self.get_square_crop_box(mask)
+    def get_square_crop(self, mask, img, resize=True, bbox=None):
+        if bbox is None:
+            bbox = self.get_square_crop_box(mask)
         x_min = bbox["x_min"]
         x_max = bbox["x_max"]
         y_min = bbox["y_min"]

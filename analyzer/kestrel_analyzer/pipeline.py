@@ -2,6 +2,7 @@ import concurrent.futures
 import errno
 import json
 import os
+import platform
 import queue
 import sys
 import threading
@@ -69,7 +70,7 @@ except (ImportError, ValueError):
         def _error(*_a, **_kw): pass
 from .ml import GPU_EP
 from .ml.speciesnet_sam_hq import DetectorSAMHQWrapper
-from .ml.provider_coordinator import ResilienceConfig, is_device_lost
+from .ml.provider_coordinator import FailureAction, ResilienceConfig, is_device_lost, is_session_dead
 from .ml.bioclip_species import BioClipSpeciesClassifier, MODEL_ID as SPECIES_MODEL_ID
 from .ml.animal_gate import AnimalGate, GATE_METHOD
 from .ml import siglip
@@ -88,6 +89,43 @@ def _write_jpeg(path: str, bgr: np.ndarray, params) -> bool:
         return False
     buf.tofile(path)
     return True
+
+
+def _write_jpeg_rgb(path: str, rgb: np.ndarray, params) -> bool:
+    """RGB -> BGR conversion + JPEG encode + write (safe to call from writer pool)."""
+    return _write_jpeg(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), params)
+
+
+def _build_thumbnail_and_jpeg(
+    img: np.ndarray,
+    noauto_linear: Optional[np.ndarray],
+    thumbnail_max_width: int,
+    jpeg_params,
+):
+    """Build downscaled sRGB thumbnail and encoded JPEG buffer (stateless, worker-safe)."""
+    if noauto_linear is not None:
+        src_h, src_w = noauto_linear.shape[:2]
+        _tgt_w = min(thumbnail_max_width, int(src_w))
+        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
+        linear_small = cv2.resize(
+            noauto_linear, (_tgt_w, _tgt_h),
+            interpolation=cv2.INTER_AREA,
+        )
+        img_small = linear_to_srgb_u8(linear_small)
+    else:
+        src_h, src_w = img.shape[:2]
+        _tgt_w = min(thumbnail_max_width, int(src_w))
+        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
+        img_small = cv2.resize(img, (_tgt_w, _tgt_h), interpolation=cv2.INTER_AREA)
+    jpeg_buf = None
+    if jpeg_params is not None:
+        ok, buf = cv2.imencode('.jpg', cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR), jpeg_params)
+        if ok:
+            jpeg_buf = buf
+    return img_small, jpeg_buf
+
+
+_STAGE_A_EOF = object()
 
 
 class ConsecutiveErrorTracker:
@@ -228,6 +266,93 @@ class AnalysisPipeline:
     # Default parallel RAW decode workers when caller omits parallel_prefetch (matches settings default).
     _DEFAULT_DECODE_WORKERS: int = 3
 
+    @staticmethod
+    def _resolve_effective_decode_workers(requested_workers: int) -> int:
+        """Choose the actual decode worker pool size for this machine.
+
+        Keeps ``requested_workers == 1`` strictly serial (deterministic tests).
+        On multi-core Apple Silicon Macs, scales up proportionally within a
+        RAM-aware cap so high-MP RAW decoding never starves ANE + Metal GPU.
+        Override explicitly via ``KESTREL_DECODE_WORKERS`` (1..16).
+        """
+        env_override = os.environ.get("KESTREL_DECODE_WORKERS", "").strip()
+        if env_override:
+            try:
+                return max(1, min(16, int(env_override)))
+            except ValueError:
+                pass
+        if requested_workers <= 1:
+            return 1
+        if sys.platform == "darwin" and platform.machine().lower() == "arm64":
+            cpus = os.cpu_count() or 4
+            try:
+                ram_gb = (
+                    os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                ) / (1024.0 ** 3)
+            except Exception:
+                ram_gb = 16.0
+            if ram_gb >= 22.0:
+                ram_cap = 6
+            elif ram_gb >= 14.0:
+                ram_cap = 5
+            else:
+                ram_cap = 4
+            scaled = min(ram_cap, max(4, cpus - 4))
+            return max(requested_workers, scaled)
+        return requested_workers
+
+    def _should_use_async_detect(self, effective_decode_workers: int, file_count: int) -> bool:
+        """True when Stage A (ANE detector) should overlap with Stage B (GPU SAM/BioCLIP/Quality)."""
+        if file_count <= 1 or self.sn_sam is None:
+            return False
+        if not (
+            callable(getattr(self.sn_sam, "detect_animals", None))
+            and callable(getattr(self.sn_sam, "segment_with_resilience", None))
+        ):
+            return False
+        env = os.environ.get("KESTREL_PIPELINE_ASYNC", "").strip().lower()
+        if env in {"0", "false", "no", "off"}:
+            return False
+        if env in {"1", "true", "yes", "on"}:
+            return True
+        if effective_decode_workers <= 1 or not self.use_gpu:
+            return False
+        coord = getattr(self.sn_sam, "coord", None)
+        if coord is None or not getattr(coord, "effective_use_gpu", False):
+            return False
+        try:
+            from .ml import coreml_backend
+            return coreml_backend.is_available()
+        except Exception:
+            return False
+
+    def _populate_decode_precomputed(self, result: dict) -> None:
+        """Precompute thumbnail, export JPEG buffer, and detector tensor on the decode worker."""
+        img = result.get("img")
+        if img is None:
+            return
+        thumb_w = getattr(self, "_decode_thumb_max_width", None)
+        if thumb_w is not None:
+            try:
+                img_small, jpeg_buf = _build_thumbnail_and_jpeg(
+                    img,
+                    result.get("noauto_linear"),
+                    int(thumb_w),
+                    getattr(self, "_decode_jpeg_params", None),
+                )
+                result["img_small"] = img_small
+                result["export_jpeg_buf"] = jpeg_buf
+            except Exception:
+                # Fall back to main-thread export path if anything unexpected occurs.
+                pass
+        if getattr(self, "_decode_prepare_detector", False) and self.sn_sam is not None:
+            prep_fn = getattr(self.sn_sam, "prepare_detector_input", None)
+            if callable(prep_fn):
+                try:
+                    result["detector_input"] = prep_fn(img)
+                except Exception:
+                    result["detector_input"] = None
+
     def _decode_image(self, image_path: str, raw_file: str) -> dict:
         """Decode one image.  Safe to call from a worker thread.
 
@@ -246,6 +371,9 @@ class AnalysisPipeline:
             "orientation": "unknown",
             "capture_time": None,
             "capture_time_warning": None,
+            "img_small": None,
+            "export_jpeg_buf": None,
+            "detector_input": None,
             "error": None,
         }
         try:
@@ -267,6 +395,7 @@ class AnalysisPipeline:
                     result["preview_by_setting"] = True
                     result["orientation"] = self._get_image_orientation(preview)
                     self._fill_capture_time(result, image_path)
+                    self._populate_decode_precomputed(result)
                     return result
             try:
                 img, raw_obj = read_image_for_pipeline(image_path)
@@ -329,6 +458,7 @@ class AnalysisPipeline:
             result["img"] = img
             result["orientation"] = self._get_image_orientation(img)
             self._fill_capture_time(result, image_path)
+            self._populate_decode_precomputed(result)
 
         except Exception as exc:
             result["error"] = exc
@@ -389,7 +519,7 @@ class AnalysisPipeline:
         total_wait_ms = 0.0
         peak_inflight = 0
 
-        max_buffered = max_workers + 1
+        max_buffered = max_workers if max_workers >= 6 else (max_workers + 1)
         semaphore = threading.Semaphore(max_buffered)
         futures_q: queue.Queue = queue.Queue()
         stop_event = threading.Event()
@@ -511,6 +641,109 @@ class AnalysisPipeline:
             f"[decode-queue] done: files={total} peak_inflight={peak_inflight} "
             f"avg_decode_ms={avg_decode:.0f} avg_wait_ms={avg_wait:.0f}"
         )
+
+    def _iter_stage_a_detected(
+        self,
+        file_list: list,
+        folder: str,
+        *,
+        max_workers: int,
+        detection_threshold: float,
+        cancel_event=None,
+    ) -> Generator[dict, None, None]:
+        """Overlap Stage A (detector on ANE + SAM CPU resize) for image N+1
+        with Stage B (GPU SAM/BioCLIP/Quality + writes) for image N.
+
+        Preserves strict ``file_list`` ordering via a bounded FIFO queue
+        (``maxsize=2``) and guarantees clean shutdown & thread join in
+        ``finally`` even on cancel or early exit.
+        """
+        out_q: queue.Queue = queue.Queue(maxsize=1)
+        stop_event = threading.Event()
+
+        def _stage_a_worker() -> None:
+            decoded_gen = self._iter_decoded(file_list, folder, max_workers=max_workers)
+            try:
+                for decoded in decoded_gen:
+                    if stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    animal_dets = None
+                    sam_input = None
+                    det_error = None
+                    det_elapsed = 0.0
+                    deferred = False
+                    if decoded.get("error") is None and decoded.get("img") is not None:
+                        coord = getattr(self.sn_sam, "coord", None)
+                        if coord is not None and (
+                            not coord.effective_use_gpu or coord.should_try_promote()
+                        ):
+                            deferred = True
+                        else:
+                            t0 = time.perf_counter()
+                            try:
+                                det_in = decoded.pop("detector_input", None)
+                                animal_dets = self.sn_sam.detect_animals(
+                                    decoded["img"],
+                                    decoded["image_path"],
+                                    threshold=detection_threshold,
+                                    detector_input=det_in,
+                                )
+                                if animal_dets:
+                                    prep_sam = getattr(self.sn_sam, "prepare_sam_input", None)
+                                    if callable(prep_sam):
+                                        sam_input = prep_sam(decoded["img"])
+                            except Exception as exc:
+                                det_error = exc
+                            det_elapsed = time.perf_counter() - t0
+                    decoded["detector_input"] = None
+                    payload = {
+                        "decoded": decoded,
+                        "animal_dets": animal_dets,
+                        "sam_input": sam_input,
+                        "det_error": det_error,
+                        "det_elapsed": det_elapsed,
+                        "deferred": deferred,
+                    }
+                    while not stop_event.is_set():
+                        try:
+                            out_q.put(payload, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop_event.is_set():
+                        break
+            finally:
+                try:
+                    decoded_gen.close()
+                except Exception:
+                    pass
+                while not stop_event.is_set():
+                    try:
+                        out_q.put(_STAGE_A_EOF, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+        worker = threading.Thread(
+            target=_stage_a_worker,
+            name="kestrel-stage-a-detector",
+            daemon=True,
+        )
+        worker.start()
+        try:
+            while True:
+                item = out_q.get()
+                if item is _STAGE_A_EOF:
+                    break
+                yield item
+        finally:
+            stop_event.set()
+            while True:
+                try:
+                    out_q.get_nowait()
+                except queue.Empty:
+                    break
+            worker.join()
 
     # Transient sharing violations are already retried inside save_database for
     # ~1.3s, so three failed saves in a row is a block, not a blip.
@@ -1228,6 +1461,13 @@ class AnalysisPipeline:
 
             _mark_stage("load_models")
             self.load_models(status_cb=status_cb, max_bird_crops=max_bird_crops)
+            effective_decode_workers = self._resolve_effective_decode_workers(decode_workers)
+            # Eagerly load detector + SAM before starting background workers so
+            # decode threads can preprocess detector tensors and Stage A can run
+            # immediately without racing lazy initialization.
+            if self.sn_sam is not None and callable(getattr(self.sn_sam, "ensure_loaded", None)):
+                if self.use_gpu or effective_decode_workers > 1:
+                    self.sn_sam.ensure_loaded()
             siglip_errors = [0]
             gate_stats = {"dropped": 0}
             if self.siglip_img is None:
@@ -1250,6 +1490,7 @@ class AnalysisPipeline:
             previous_image = None
             previous_image_path = None
             previous_orientation = None
+            previous_capture_time = None
             if not database.empty:
                 last_row = database.iloc[-1]
                 last_filename = last_row["filename"]
@@ -1260,506 +1501,1045 @@ class AnalysisPipeline:
                         previous_image = img
                         previous_image_path = last_image_path
                         previous_orientation = self._get_image_orientation(img)
+                        try:
+                            previous_capture_time = get_capture_time(last_image_path)
+                        except Exception:
+                            previous_capture_time = None
             scene_count = database["scene_count"].max() if not database.empty else 0
 
+            use_async_detect = self._should_use_async_detect(effective_decode_workers, len(new_files))
+            self._decode_thumb_max_width = thumbnail_max_width
+            self._decode_jpeg_params = jpeg_params
+            self._decode_prepare_detector = bool(
+                self.sn_sam is not None
+                and getattr(self.sn_sam, "detector", None) is not None
+                and callable(getattr(self.sn_sam, "prepare_detector_input", None))
+                and effective_decode_workers > 1
+            )
+            _debug(
+                f"[pipeline] workers: requested={decode_workers} effective={effective_decode_workers} "
+                f"async_detect={use_async_detect} prep_detector={self._decode_prepare_detector}"
+            )
+
             last_done_file = ""
-            for idx, decoded in enumerate(
-                self._iter_decoded(new_files, folder, max_workers=decode_workers),
-                start=1,
-            ):
-                raw_file = decoded["file_name"]
-                self._current_file = raw_file
+            if use_async_detect:
+                stage_iter = self._iter_stage_a_detected(
+                    new_files,
+                    folder,
+                    max_workers=effective_decode_workers,
+                    detection_threshold=detection_threshold,
+                    cancel_event=cancel_event,
+                )
+            else:
+                stage_iter = (
+                    {"decoded": d, "deferred": True}
+                    for d in self._iter_decoded(new_files, folder, max_workers=effective_decode_workers)
+                )
 
-                # GPU lost while handling the previous image (it finished and
-                # was saved, on CPU). Stop here so the caller can continue in a
-                # fresh process; the remaining files are picked up on resume.
-                if stop_on_gpu_loss and self._note_gpu_lost(last_done_file, status_cb, restart_on_cpu_fallback):
-                    return
-                last_done_file = raw_file
+            use_io_pool = bool(effective_decode_workers > 1 or use_async_detect)
+            io_pool = (
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="kestrel-io"
+                )
+                if use_io_pool
+                else None
+            )
+            try:
+                for idx, stage_item in enumerate(stage_iter, start=1):
+                    decoded = stage_item["decoded"]
+                    raw_file = decoded["file_name"]
+                    self._current_file = raw_file
 
-                # Pause: wait until resume or until cancel_event is set.
-                if pause_event is not None:
-                    while not pause_event.is_set():
-                        if cancel_event is not None and cancel_event.is_set():
-                            if status_cb:
-                                status_cb('Cancelled')
-                            return
-                        # Wait with timeout to be interruptible
-                        pause_event.wait(timeout=0.5)
-                if cancel_event is not None and cancel_event.is_set():
-                    if status_cb:
-                        status_cb('Cancelled')
-                    return
+                    # GPU lost while handling the previous image (it finished and
+                    # was saved, on CPU). Stop here so the caller can continue in a
+                    # fresh process; the remaining files are picked up on resume.
+                    if stop_on_gpu_loss and self._note_gpu_lost(last_done_file, status_cb, restart_on_cpu_fallback):
+                        return
+                    last_done_file = raw_file
 
-                entry = {
-                    "filename": raw_file,
-                    "species": "Unknown",
-                    "species_confidence": 0.0,
-                    "family": "Unknown",
-                    "family_confidence": 0.0,
-                    "quality": -1.0,
-                    quality.COLUMN: -1.0,
-                    "export_path": "N/A",
-                    "crop_path": "N/A",
-                    "crops_json": "[]",
-                    "primary_crop_index": 0,
-                    "scene_count": scene_count,
-                    "feature_similarity": -1.0,
-                    "feature_confidence": -1.0,
-                    "color_similarity": -1.0,
-                    "color_confidence": -1.0,
-                    "similar": False,
-                    "secondary_species_list": [],
-                    "secondary_species_scores": [],
-                    "secondary_family_list": [],
-                    "secondary_family_scores": [],
-                    "exposure_correction": 0.0,
-                    "exposure_pipeline": "legacy_auto_bright_v1",
-                    "exposure_subject_stops": 0.0,
-                    "exposure_meter_scale": 1.0,
-                    "detection_scores": [],
-                    "capture_time": "",
-                    # Half of the row's identity. Blank when the entry could not
-                    # be measured at listing time, which keeps it "unknown"
-                    # rather than asserting a size that was never observed.
-                    "file_size": (
-                        disk_sizes.get(raw_file, -1)
-                        if disk_sizes.get(raw_file, -1) >= 0
-                        else ""
-                    ),
-                    "orientation": "unknown",
-                }
+                    # Pause: wait until resume or until cancel_event is set.
+                    if pause_event is not None:
+                        while not pause_event.is_set():
+                            if cancel_event is not None and cancel_event.is_set():
+                                if status_cb:
+                                    status_cb('Cancelled')
+                                return
+                            # Wait with timeout to be interruptible
+                            pause_event.wait(timeout=0.5)
+                    if cancel_event is not None and cancel_event.is_set():
+                        if status_cb:
+                            status_cb('Cancelled')
+                        return
 
-                image_path = decoded["image_path"]
-                raw_meter_scale = decoded["raw_meter_scale"]
-                frame_failed = False
-                try:
-                    stage_ctx["stage"] = "read_image"
-                    stage_ctx["file"] = raw_file
+                    entry = {
+                        "filename": raw_file,
+                        "species": "Unknown",
+                        "species_confidence": 0.0,
+                        "family": "Unknown",
+                        "family_confidence": 0.0,
+                        "quality": -1.0,
+                        quality.COLUMN: -1.0,
+                        "export_path": "N/A",
+                        "crop_path": "N/A",
+                        "crops_json": "[]",
+                        "primary_crop_index": 0,
+                        "scene_count": scene_count,
+                        "feature_similarity": -1.0,
+                        "feature_confidence": -1.0,
+                        "color_similarity": -1.0,
+                        "color_confidence": -1.0,
+                        "similar": False,
+                        "secondary_species_list": [],
+                        "secondary_species_scores": [],
+                        "secondary_family_list": [],
+                        "secondary_family_scores": [],
+                        "exposure_correction": 0.0,
+                        "exposure_pipeline": "legacy_auto_bright_v1",
+                        "exposure_subject_stops": 0.0,
+                        "exposure_meter_scale": 1.0,
+                        "detection_scores": [],
+                        "capture_time": "",
+                        # Half of the row's identity. Blank when the entry could not
+                        # be measured at listing time, which keeps it "unknown"
+                        # rather than asserting a size that was never observed.
+                        "file_size": (
+                            disk_sizes.get(raw_file, -1)
+                            if disk_sizes.get(raw_file, -1) >= 0
+                            else ""
+                        ),
+                        "orientation": "unknown",
+                    }
 
-                    # Re-raise any decode error inside the per-image error handler.
-                    if decoded["error"] is not None:
-                        raise decoded["error"]
+                    image_path = decoded["image_path"]
+                    raw_meter_scale = decoded["raw_meter_scale"]
+                    frame_failed = False
+                    siglip_frame_fut = None
+                    crop_write_futures = []
+                    try:
+                        stage_ctx["stage"] = "read_image"
+                        stage_ctx["file"] = raw_file
 
-                    img = decoded["img"]
-                    noauto_linear = decoded["noauto_linear"]
+                        # Re-raise any decode error inside the per-image error handler.
+                        if decoded["error"] is not None:
+                            raise decoded["error"]
 
-                    if img is None:
-                        raise RuntimeError("Image build returned None")
+                        img = decoded.pop("img", None)
+                        noauto_linear = decoded.pop("noauto_linear", None)
 
-                    entry["exposure_pipeline"] = decoded["exposure_pipeline"]
-                    entry["exposure_meter_scale"] = float(raw_meter_scale)
-                    # Live-status visibility for the embedded-preview fallback
-                    # (Nikon HE NEFs etc.). The "Processed" message below
-                    # overwrites this almost immediately for normal files;
-                    # showing it here surfaces the warning in the Live
-                    # dialog's status line during heavy ML work for the same
-                    # file, where the user is most likely to notice it.
-                    used_preview_fallback = (
-                        decoded.get("exposure_pipeline") == "embedded_preview_jpeg"
-                        and not decoded.get("preview_by_setting")
-                    )
-                    if decoded.get("meter_warning"):
-                        log_warning(
-                            self._log_path,
-                            decoded["meter_warning"],
-                            stage=stage_ctx["stage"],
-                            context={"file": raw_file, "folder": folder},
+                        if img is None:
+                            raise RuntimeError("Image build returned None")
+
+                        entry["exposure_pipeline"] = decoded["exposure_pipeline"]
+                        entry["exposure_meter_scale"] = float(raw_meter_scale)
+                        # Live-status visibility for the embedded-preview fallback
+                        # (Nikon HE NEFs etc.). The "Processed" message below
+                        # overwrites this almost immediately for normal files;
+                        # showing it here surfaces the warning in the Live
+                        # dialog's status line during heavy ML work for the same
+                        # file, where the user is most likely to notice it.
+                        used_preview_fallback = (
+                            decoded.get("exposure_pipeline") == "embedded_preview_jpeg"
+                            and not decoded.get("preview_by_setting")
                         )
-                        if used_preview_fallback and status_cb:
-                            status_cb(
-                                f"⚠ {raw_file}: LibRaw can't decompress "
-                                "sensor data; using embedded JPEG preview"
-                            )
-                    if decoded.get("capture_time_warning"):
-                        log_warning(
-                            self._log_path,
-                            decoded["capture_time_warning"],
-                            stage=stage_ctx["stage"],
-                            context={"file": raw_file, "folder": folder},
-                        )
-
-                    current_orientation = decoded["orientation"]
-                    entry["orientation"] = current_orientation
-
-                    ct = decoded["capture_time"]
-                    entry["capture_time"] = ct.isoformat() if ct is not None else ""
-
-                    stage_ctx["stage"] = "compute_similarity"
-
-                    preserved_row = errored_rows_by_filename.get(raw_file)
-
-                    def _coerce_float(v, default):
-                        try:
-                            f = float(v)
-                            return f if f == f else default  # NaN check
-                        except (TypeError, ValueError):
-                            return default
-
-                    preserved_feat_sim = _coerce_float(preserved_row.get("feature_similarity"), -1.0) if preserved_row else -1.0
-                    preserved_was_similar = bool(preserved_row.get("similar", False)) if preserved_row else False
-                    preserved_sim_valid = bool(
-                        preserved_row is not None
-                        and (preserved_feat_sim >= 0.0 or preserved_was_similar)
-                    )
-
-                    if preserved_sim_valid:
-                        # Reuse similarity from the prior (errored) attempt. The
-                        # previous_image AKAZE was originally computed against is
-                        # gone, but the saved values are still authoritative —
-                        # the source images haven't changed.
-                        preserved_scene = int(_coerce_float(preserved_row.get("scene_count"), scene_count))
-                        entry.update(
-                            {
-                                "feature_similarity": preserved_feat_sim,
-                                "feature_confidence": _coerce_float(preserved_row.get("feature_confidence"), -1.0),
-                                "color_similarity": _coerce_float(preserved_row.get("color_similarity"), -1.0),
-                                "color_confidence": _coerce_float(preserved_row.get("color_confidence"), -1.0),
-                                "scene_count": preserved_scene,
-                                "similar": preserved_was_similar,
-                            }
-                        )
-                        # Keep the running scene counter monotonic so subsequent
-                        # genuinely-new scenes get unique IDs.
-                        scene_count = max(scene_count, preserved_scene)
-                    else:
-                        # No usable preserved values. If this is a retry image,
-                        # reset previous_image to its alphabetical predecessor
-                        # so AKAZE compares against the right neighbor instead
-                        # of whatever rolled in from the last DB row.
-                        if preserved_row is not None:
-                            prev_idx = files_idx.get(raw_file, -1) - 1
-                            if prev_idx >= 0:
-                                pred_filename = files[prev_idx]
-                                pred_path = os.path.join(folder, pred_filename)
-                                if os.path.exists(pred_path):
-                                    try:
-                                        pred_img = read_image(pred_path)
-                                    except Exception:
-                                        pred_img = None
-                                    if pred_img is not None:
-                                        previous_image = pred_img
-                                        previous_image_path = pred_path
-                                        previous_orientation = self._get_image_orientation(pred_img)
-                            else:
-                                previous_image = None
-                                previous_image_path = None
-                                previous_orientation = None
-
-                        capture_gap_seconds = None
-                        try:
-                            capture_gap_seconds = compute_capture_time_gap(
-                                previous_image_path, image_path
-                            ) if previous_image_path else None
-                        except Exception as e:
+                        if decoded.get("meter_warning"):
                             log_warning(
                                 self._log_path,
-                                f"Timestamp similarity check failed: {e}",
+                                decoded["meter_warning"],
+                                stage=stage_ctx["stage"],
+                                context={"file": raw_file, "folder": folder},
+                            )
+                            if used_preview_fallback and status_cb:
+                                status_cb(
+                                    f"⚠ {raw_file}: LibRaw can't decompress "
+                                    "sensor data; using embedded JPEG preview"
+                                )
+                        if decoded.get("capture_time_warning"):
+                            log_warning(
+                                self._log_path,
+                                decoded["capture_time_warning"],
                                 stage=stage_ctx["stage"],
                                 context={"file": raw_file, "folder": folder},
                             )
 
-                        timestamp_similar = (
-                            None if capture_gap_seconds is None
-                            else capture_gap_seconds <= scene_time_threshold
-                        )
-                        # A long pause between frames is a scene break on its
-                        # own, regardless of how alike the two frames look.
-                        # Without it, AKAZE chains visually-similar frames
-                        # indefinitely: an hour at one pond against one
-                        # background collapses into a single scene of hundreds
-                        # of images. Disabled (0) by default so existing
-                        # folders re-analyze to the same scenes as before.
-                        time_gap_break = (
-                            scene_break_gap_seconds > 0
-                            and capture_gap_seconds is not None
-                            and capture_gap_seconds > scene_break_gap_seconds
+                        current_orientation = decoded["orientation"]
+                        entry["orientation"] = current_orientation
+
+                        ct = decoded["capture_time"]
+                        entry["capture_time"] = ct.isoformat() if ct is not None else ""
+
+                        stage_ctx["stage"] = "compute_similarity"
+
+                        preserved_row = errored_rows_by_filename.get(raw_file)
+
+                        def _coerce_float(v, default):
+                            try:
+                                f = float(v)
+                                return f if f == f else default  # NaN check
+                            except (TypeError, ValueError):
+                                return default
+
+                        preserved_feat_sim = _coerce_float(preserved_row.get("feature_similarity"), -1.0) if preserved_row else -1.0
+                        preserved_was_similar = bool(preserved_row.get("similar", False)) if preserved_row else False
+                        preserved_sim_valid = bool(
+                            preserved_row is not None
+                            and (preserved_feat_sim >= 0.0 or preserved_was_similar)
                         )
 
-                        orientation_changed = (
-                            previous_orientation is not None
-                            and current_orientation != "unknown"
-                            and previous_orientation != "unknown"
-                            and current_orientation != previous_orientation
-                        )
-
-                        if orientation_changed or time_gap_break:
-                            scene_count += 1
+                        if preserved_sim_valid:
+                            # Reuse similarity from the prior (errored) attempt. The
+                            # previous_image AKAZE was originally computed against is
+                            # gone, but the saved values are still authoritative —
+                            # the source images haven't changed.
+                            preserved_scene = int(_coerce_float(preserved_row.get("scene_count"), scene_count))
                             entry.update(
                                 {
-                                    "feature_similarity": -1.0,
-                                    "feature_confidence": -1.0,
-                                    "color_similarity": -1.0,
-                                    "color_confidence": -1.0,
-                                    "scene_count": scene_count,
-                                    "similar": False,
+                                    "feature_similarity": preserved_feat_sim,
+                                    "feature_confidence": _coerce_float(preserved_row.get("feature_confidence"), -1.0),
+                                    "color_similarity": _coerce_float(preserved_row.get("color_similarity"), -1.0),
+                                    "color_confidence": _coerce_float(preserved_row.get("color_confidence"), -1.0),
+                                    "scene_count": preserved_scene,
+                                    "similar": preserved_was_similar,
                                 }
                             )
-                        elif timestamp_similar is True:
-                            # Images captured within the same second — treat as similar, skip AKAZE
-                            entry.update(
-                                {
-                                    "feature_similarity": -1.0,
-                                    "feature_confidence": -1.0,
-                                    "color_similarity": -1.0,
-                                    "color_confidence": -1.0,
-                                    "scene_count": scene_count,
-                                    "similar": True,
-                                }
-                            )
+                            # Keep the running scene counter monotonic so subsequent
+                            # genuinely-new scenes get unique IDs.
+                            scene_count = max(scene_count, preserved_scene)
                         else:
-                            similarity = compute_image_similarity_akaze(previous_image, img)
-                            if not similarity["similar"]:
-                                scene_count += 1
-                            entry.update(
-                                {
-                                    "feature_similarity": similarity["feature_similarity"],
-                                    "feature_confidence": similarity["feature_confidence"],
-                                    "color_similarity": similarity["color_similarity"],
-                                    "color_confidence": similarity["color_confidence"],
-                                    "scene_count": scene_count,
-                                    "similar": similarity["similar"],
-                                }
-                            )
-                    # Hold the previous image by reference, not by copy. The next
-                    # iteration rebinds ``img`` to a fresh decoded array, so the
-                    # old array stays alive for AKAZE via this reference. The
-                    # per-detection patch-and-restore in ``process_subject_items``
-                    # keeps ``img`` pristine across the rest of this iteration.
-                    # Skipping a 45 MP uint8 copy (~135 MB memcpy) here closes
-                    # a significant slice of the gap between "bird crop shown"
-                    # and "next image thumbnail shown".
-                    previous_image = img
-                    previous_image_path = image_path
-                    previous_orientation = current_orientation
+                            # No usable preserved values. If this is a retry image,
+                            # reset previous_image to its alphabetical predecessor
+                            # so AKAZE compares against the right neighbor instead
+                            # of whatever rolled in from the last DB row.
+                            if preserved_row is not None:
+                                prev_idx = files_idx.get(raw_file, -1) - 1
+                                if prev_idx >= 0:
+                                    pred_filename = files[prev_idx]
+                                    pred_path = os.path.join(folder, pred_filename)
+                                    if os.path.exists(pred_path):
+                                        try:
+                                            pred_img = read_image(pred_path)
+                                        except Exception:
+                                            pred_img = None
+                                        if pred_img is not None:
+                                            previous_image = pred_img
+                                            previous_image_path = pred_path
+                                            previous_orientation = self._get_image_orientation(pred_img)
+                                            try:
+                                                previous_capture_time = get_capture_time(pred_path)
+                                            except Exception:
+                                                previous_capture_time = None
+                                else:
+                                    previous_image = None
+                                    previous_image_path = None
+                                    previous_orientation = None
+                                    previous_capture_time = None
 
-                    stage_ctx["stage"] = "export_image"
-                    export_path = os.path.join(export_dir, f"{os.path.splitext(raw_file)[0]}_export.jpg")
-                    # Thumbnail must be free of baked-in exposure correction so the
-                    # browser's live correction (driven by entry.exposure_correction)
-                    # does not double-apply the meter_scale component. For RAW,
-                    # render directly from noauto_linear (no meter scale). For
-                    # non-RAW, img already has no correction applied.
-                    #
-                    # Downsize FIRST in linear float space, THEN apply the sRGB
-                    # curve. This was the biggest single cost in the gap between
-                    # "bird thumbnails shown for image N" and "thumbnail shown
-                    # for image N+1" — the old code ran the full gamma LUT on
-                    # the entire 45 MP linear frame before shrinking to ~1 MP,
-                    # which is ~40x more work than necessary. Downsizing in
-                    # linear space with INTER_AREA is also more physically
-                    # correct for photographs (standard practice in any serious
-                    # image pipeline — avoids edge/highlight artifacts that
-                    # come from box-filtering gamma-compressed values).
-                    if noauto_linear is not None:
-                        src_h, src_w = noauto_linear.shape[:2]
-                        _tgt_w = min(thumbnail_max_width, int(src_w))
-                        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
-                        linear_small = cv2.resize(
-                            noauto_linear, (_tgt_w, _tgt_h),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                        img_small = linear_to_srgb_u8(linear_small)
-                    else:
-                        src_h, src_w = img.shape[:2]
-                        _tgt_w = min(thumbnail_max_width, int(src_w))
-                        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
-                        img_small = cv2.resize(img, (_tgt_w, _tgt_h), interpolation=cv2.INTER_AREA)
-                    _write_jpeg(
-                        export_path,
-                        cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR),
-                        jpeg_params,
-                    )
-                    # Store relative path for cross-platform compatibility
-                    export_path_rel = os.path.relpath(export_path, folder)
-                    entry.update({"export_path": export_path_rel})
-                    if thumbnail_cb:
-                        thumbnail_cb({"filename": raw_file, "thumbnail": img_small, "export_path": export_path_rel})
-
-                    # Smart search: one SigLIP embedding of the downscaled whole
-                    # frame (the export JPEG's pixels), for context queries.
-                    frame_emb = None
-                    if frame_store_effective is not None:
-                        stage_ctx["stage"] = "siglip_frame"
-                        _t = time.perf_counter()
-                        try:
-                            frame_emb = self.sn_sam.run_with_resilience(
-                                lambda: self.siglip_img.embed(img_small)[0]
-                            )
-                        except Exception as _fe:
-                            siglip_errors[0] += 1
-                            if siglip_errors[0] <= 3:
+                            capture_gap_seconds = None
+                            try:
+                                if previous_capture_time is not None and ct is not None:
+                                    capture_gap_seconds = abs((previous_capture_time - ct).total_seconds())
+                                elif previous_image_path and ct is not None and previous_capture_time is None:
+                                    capture_gap_seconds = compute_capture_time_gap(
+                                        previous_image_path, image_path
+                                    )
+                            except Exception as e:
                                 log_warning(
                                     self._log_path,
-                                    f"[siglip] frame embed failed for {raw_file}: {type(_fe).__name__}: {_fe}",
-                                    stage="siglip_frame",
+                                    f"Timestamp similarity check failed: {e}",
+                                    stage=stage_ctx["stage"],
+                                    context={"file": raw_file, "folder": folder},
                                 )
-                        self._timing_add("siglip_frame", _t)
 
-                    stage_ctx["stage"] = "detection_segmentation"
-                    # MegaDetector + SAM-HQ. Every returned box is an "animal"
-                    # proposal at/above the detection threshold; the BioCLIP
-                    # gate + routing below decide what it is (pipeline 3.0.0).
-                    # mask_threshold is accepted for API compatibility; SAM-HQ ignores it (see settings tooltip).
-                    _t_stage = time.perf_counter()
-                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
-                        img,
-                        image_path,
-                        wildlife_enabled=wildlife_enabled,
-                        threshold=detection_threshold,
-                        mask_threshold=mask_threshold,
-                    )
-                    self._timing_add("detector_sam", _t_stage)
+                            timestamp_similar = (
+                                None if capture_gap_seconds is None
+                                else capture_gap_seconds <= scene_time_threshold
+                            )
+                            # A long pause between frames is a scene break on its
+                            # own, regardless of how alike the two frames look.
+                            # Without it, AKAZE chains visually-similar frames
+                            # indefinitely: an hour at one pond against one
+                            # background collapses into a single scene of hundreds
+                            # of images. Disabled (0) by default so existing
+                            # folders re-analyze to the same scenes as before.
+                            time_gap_break = (
+                                scene_break_gap_seconds > 0
+                                and capture_gap_seconds is not None
+                                and capture_gap_seconds > scene_break_gap_seconds
+                            )
 
-                    def extract_crop(i):
-                        crop_bbox = self.sn_sam.get_square_crop_box(masks[i])
-                        if noauto_linear is not None:
-                            # RAW numpy path — no additional rawpy calls.
-                            stops = self._compute_stops_numpy(
-                                noauto_linear, masks[i], raw_meter_scale, exposure_quality
+                            orientation_changed = (
+                                previous_orientation is not None
+                                and current_orientation != "unknown"
+                                and previous_orientation != "unknown"
+                                and current_orientation != previous_orientation
                             )
-                            total_scale = float(raw_meter_scale) * (2.0 ** float(stops))
-                            bbox_tuple = (
-                                crop_bbox["y_min"], crop_bbox["x_min"],
-                                crop_bbox["y_max"], crop_bbox["x_max"],
+
+                            if orientation_changed or time_gap_break:
+                                scene_count += 1
+                                entry.update(
+                                    {
+                                        "feature_similarity": -1.0,
+                                        "feature_confidence": -1.0,
+                                        "color_similarity": -1.0,
+                                        "color_confidence": -1.0,
+                                        "scene_count": scene_count,
+                                        "similar": False,
+                                    }
+                                )
+                            elif timestamp_similar is True:
+                                # Images captured within the same second — treat as similar, skip AKAZE
+                                entry.update(
+                                    {
+                                        "feature_similarity": -1.0,
+                                        "feature_confidence": -1.0,
+                                        "color_similarity": -1.0,
+                                        "color_confidence": -1.0,
+                                        "scene_count": scene_count,
+                                        "similar": True,
+                                    }
+                                )
+                            else:
+                                similarity = compute_image_similarity_akaze(previous_image, img)
+                                if not similarity["similar"]:
+                                    scene_count += 1
+                                entry.update(
+                                    {
+                                        "feature_similarity": similarity["feature_similarity"],
+                                        "feature_confidence": similarity["feature_confidence"],
+                                        "color_similarity": similarity["color_similarity"],
+                                        "color_confidence": similarity["color_confidence"],
+                                        "scene_count": scene_count,
+                                        "similar": similarity["similar"],
+                                    }
+                                )
+                        # Hold the previous image by reference, not by copy. The next
+                        # iteration rebinds ``img`` to a fresh decoded array, so the
+                        # old array stays alive for AKAZE via this reference.
+                        previous_image = img
+                        previous_image_path = image_path
+                        previous_orientation = current_orientation
+                        previous_capture_time = ct
+
+                        stage_ctx["stage"] = "export_image"
+                        export_path = os.path.join(export_dir, f"{os.path.splitext(raw_file)[0]}_export.jpg")
+                        img_small = decoded.pop("img_small", None)
+                        export_jpeg_buf = decoded.pop("export_jpeg_buf", None)
+                        if img_small is None:
+                            img_small, export_jpeg_buf = _build_thumbnail_and_jpeg(
+                                img, noauto_linear, thumbnail_max_width, jpeg_params
                             )
-                            corrected_crop = self._apply_crop_numpy(noauto_linear, bbox_tuple, total_scale)
-                            # Patch the exposure-corrected crop in place on ``img``,
-                            # take the square crop, then restore the original pixels
-                            # before the next detection runs (two crop-sized copies
-                            # instead of a full-frame ``img.copy()`` per detection).
-                            y0, y1 = crop_bbox["y_min"], crop_bbox["y_max"]
-                            x0, x1 = crop_bbox["x_min"], crop_bbox["x_max"]
-                            original_patch = img[y0:y1, x0:x1].copy()
-                            img[y0:y1, x0:x1] = corrected_crop
-                            try:
-                                quality_crop, quality_mask = self.sn_sam.get_square_crop(masks[i], img, resize=True)
-                            finally:
-                                img[y0:y1, x0:x1] = original_patch
-                            total_stops = ec_compose_total_stops(stops, raw_meter_scale)
-                            meter_scale = float(raw_meter_scale)
-                            pipeline_mode = "numpy_linear_v2"
+                        if export_jpeg_buf is not None:
+                            export_jpeg_buf.tofile(export_path)
                         else:
-                            # Non-RAW / JPEG path — no exposure correction.
-                            stops = 0.0
-                            total_stops = 0.0
-                            meter_scale = 1.0
-                            pipeline_mode = "legacy_auto_bright_v1"
-                            quality_crop, quality_mask = self.sn_sam.get_square_crop(masks[i], img, resize=True)
-                        return {
-                            "index": i,
-                            "confidence": float(pred_score[i]),
-                            "quality_crop": quality_crop,
-                            "quality_mask": quality_mask,
-                            "stops": stops,
-                            "total_stops": total_stops,
-                            "exposure_pipeline": pipeline_mode,
-                            "exposure_subject_stops": round(float(stops), 4),
-                            "exposure_meter_scale": round(meter_scale, 6),
-                            "crop_bbox": crop_bbox,
-                        }
-
-                    def gate_and_route(indices):
-                        """Crop + BioCLIP-embed every proposal once, then (from that one
-                        embedding) drop false positives and route bird vs wildlife.
-                        Applies the per-class ``max_bird_crops`` cap in detector-
-                        confidence order. Birds first, then wildlife (as before)."""
-                        stage_ctx["stage"] = "process_subjects"
-                        items = [extract_crop(i) for i in indices]
-                        birds, wild = [], []
-                        for it in items:
-                            stage_ctx["stage"] = "bioclip_embed"
-                            _t = time.perf_counter()
-                            it["embedding"] = self.sn_sam.run_with_resilience(
-                                lambda _c=it["quality_crop"]: self.species_clf.embed(_c)[0]
+                            _write_jpeg(
+                                export_path,
+                                cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR),
+                                jpeg_params,
                             )
-                            self._timing_add("bioclip", _t)
-                            stage_ctx["stage"] = "gate_route"
-                            _t = time.perf_counter()
-                            score = self.animal_gate.animal_score(it["embedding"]) if self.animal_gate else 1.0
-                            it["animal_score"] = float(score)
-                            if self.animal_gate is not None and not self.animal_gate.keep_score(score, detection_threshold):
-                                gate_stats["dropped"] += 1
+                        # Store relative path for cross-platform compatibility
+                        export_path_rel = os.path.relpath(export_path, folder)
+                        entry.update({"export_path": export_path_rel})
+                        if thumbnail_cb:
+                            thumbnail_cb({"filename": raw_file, "thumbnail": img_small, "export_path": export_path_rel})
+
+                        # Smart search: one SigLIP embedding of the downscaled whole
+                        # frame (the export JPEG's pixels), for context queries.
+                        # When an I/O worker pool is active, overlap this CPU call with
+                        # Stage B SAM-HQ + BioCLIP on Metal GPU and join before siglip_crop.
+                        frame_emb = None
+                        siglip_frame_resolved = False
+
+                        def _run_siglip_frame_bg(_small):
+                            t0 = time.perf_counter()
+                            aux_lock_fn = getattr(self.sn_sam, "_get_aux_lock", None)
+                            if callable(aux_lock_fn):
+                                with aux_lock_fn():
+                                    emb = self.siglip_img.embed(_small)[0]
+                            else:
+                                emb = self.siglip_img.embed(_small)[0]
+                            return emb, time.perf_counter() - t0
+
+                        if frame_store_effective is not None:
+                            if io_pool is not None:
+                                siglip_frame_fut = io_pool.submit(_run_siglip_frame_bg, img_small)
+                            else:
+                                stage_ctx["stage"] = "siglip_frame"
+                                _t = time.perf_counter()
+                                try:
+                                    frame_emb = self.sn_sam.run_with_resilience(
+                                        lambda: self.siglip_img.embed(img_small)[0]
+                                    )
+                                except Exception as _fe:
+                                    siglip_errors[0] += 1
+                                    if siglip_errors[0] <= 3:
+                                        log_warning(
+                                            self._log_path,
+                                            f"[siglip] frame embed failed for {raw_file}: {type(_fe).__name__}: {_fe}",
+                                            stage="siglip_frame",
+                                        )
+                                self._timing_add("siglip_frame", _t)
+                                siglip_frame_resolved = True
+
+                        def _resolve_siglip_frame():
+                            nonlocal frame_emb, siglip_frame_resolved, siglip_frame_fut
+                            if siglip_frame_resolved:
+                                return frame_emb
+                            siglip_frame_resolved = True
+                            if siglip_frame_fut is None:
+                                return None
+                            fut = siglip_frame_fut
+                            siglip_frame_fut = None
+                            try:
+                                emb, elapsed = fut.result()
+                                frame_emb = emb
+                                if "stage_times" not in self.__dict__:
+                                    self.stage_times, self.stage_counts = {}, {}
+                                self.stage_times["siglip_frame"] = (
+                                    self.stage_times.get("siglip_frame", 0.0) + elapsed
+                                )
+                                self.stage_counts["siglip_frame"] = (
+                                    self.stage_counts.get("siglip_frame", 0) + 1
+                                )
+                            except Exception:
+                                # Retry once through provider resilience on main thread.
+                                _prev_stage = stage_ctx["stage"]
+                                stage_ctx["stage"] = "siglip_frame"
+                                _t = time.perf_counter()
+                                try:
+                                    frame_emb = self.sn_sam.run_with_resilience(
+                                        lambda: self.siglip_img.embed(img_small)[0]
+                                    )
+                                except Exception as _fe:
+                                    siglip_errors[0] += 1
+                                    if siglip_errors[0] <= 3:
+                                        log_warning(
+                                            self._log_path,
+                                            f"[siglip] frame embed failed for {raw_file}: {type(_fe).__name__}: {_fe}",
+                                            stage="siglip_frame",
+                                        )
+                                self._timing_add("siglip_frame", _t)
+                                stage_ctx["stage"] = _prev_stage
+                            return frame_emb
+
+                        stage_ctx["stage"] = "detection_segmentation"
+                        # MegaDetector + SAM-HQ. Every returned box is an "animal"
+                        # proposal at/above the detection threshold; the BioCLIP
+                        # gate + routing below decide what it is (pipeline 3.0.0).
+                        # mask_threshold is accepted for API compatibility; SAM-HQ ignores it (see settings tooltip).
+                        _t_stage = time.perf_counter()
+                        det_error = stage_item.get("det_error")
+                        if det_error is not None:
+                            if is_session_dead(det_error) or is_device_lost(det_error):
+                                # Stage A already observed a dead GPU session: demote & rebuild
+                                # all sessions on CPU under the wrapper locks before retrying.
+                                coord = getattr(self.sn_sam, "coord", None)
+                                if coord is not None and coord.on_run_failure(det_error) == FailureAction.RECREATE_AND_RETRY:
+                                    self.sn_sam.recreate_sessions(target_use_gpu=False)
+                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                    img,
+                                    image_path,
+                                    wildlife_enabled=wildlife_enabled,
+                                    threshold=detection_threshold,
+                                    mask_threshold=mask_threshold,
+                                )
+                            else:
+                                raise det_error
+                        elif not stage_item.get("deferred", True):
+                            masks, pred_boxes, pred_class, pred_score = self.sn_sam.segment_with_resilience(
+                                img,
+                                image_path,
+                                stage_item.get("animal_dets") or [],
+                                prepared_sam_input=stage_item.get("sam_input"),
+                                wildlife_enabled=wildlife_enabled,
+                                threshold=detection_threshold,
+                                mask_threshold=mask_threshold,
+                            )
+                        else:
+                            det_in = decoded.pop("detector_input", None)
+                            if det_in is not None:
+                                try:
+                                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                        img,
+                                        image_path,
+                                        wildlife_enabled=wildlife_enabled,
+                                        threshold=detection_threshold,
+                                        mask_threshold=mask_threshold,
+                                        detector_input=det_in,
+                                    )
+                                except TypeError:
+                                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                        img,
+                                        image_path,
+                                        wildlife_enabled=wildlife_enabled,
+                                        threshold=detection_threshold,
+                                        mask_threshold=mask_threshold,
+                                    )
+                            else:
+                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                    img,
+                                    image_path,
+                                    wildlife_enabled=wildlife_enabled,
+                                    threshold=detection_threshold,
+                                    mask_threshold=mask_threshold,
+                                )
+                        self._timing_add("detector_sam", _t_stage)
+
+                        def extract_crop(i):
+                            crop_bbox = self.sn_sam.get_square_crop_box(masks[i])
+                            if noauto_linear is not None:
+                                # RAW numpy path — no additional rawpy calls, no full-frame copy,
+                                # and no in-place mutation of ``img``.
+                                stops = self._compute_stops_numpy(
+                                    noauto_linear, masks[i], raw_meter_scale, exposure_quality
+                                )
+                                total_scale = float(raw_meter_scale) * (2.0 ** float(stops))
+                                y0, y1 = crop_bbox["y_min"], crop_bbox["y_max"]
+                                x0, x1 = crop_bbox["x_min"], crop_bbox["x_max"]
+                                corrected_crop = self._apply_crop_numpy(
+                                    noauto_linear, (y0, x0, y1, x1), total_scale
+                                )
+                                mask_slice = masks[i][y0:y1, x0:x1]
+                                quality_crop = cv2.resize(corrected_crop, (1024, 1024))
+                                quality_mask = cv2.resize(mask_slice.astype(np.uint8), (1024, 1024))
+                                total_stops = ec_compose_total_stops(stops, raw_meter_scale)
+                                meter_scale = float(raw_meter_scale)
+                                pipeline_mode = "numpy_linear_v2"
+                            else:
+                                # Non-RAW / JPEG path — no exposure correction.
+                                stops = 0.0
+                                total_stops = 0.0
+                                meter_scale = 1.0
+                                pipeline_mode = "legacy_auto_bright_v1"
+                                try:
+                                    quality_crop, quality_mask = self.sn_sam.get_square_crop(
+                                        masks[i], img, resize=True, bbox=crop_bbox
+                                    )
+                                except TypeError:
+                                    quality_crop, quality_mask = self.sn_sam.get_square_crop(
+                                        masks[i], img, resize=True
+                                    )
+                            return {
+                                "index": i,
+                                "confidence": float(pred_score[i]),
+                                "quality_crop": quality_crop,
+                                "quality_mask": quality_mask,
+                                "stops": stops,
+                                "total_stops": total_stops,
+                                "exposure_pipeline": pipeline_mode,
+                                "exposure_subject_stops": round(float(stops), 4),
+                                "exposure_meter_scale": round(meter_scale, 6),
+                                "crop_bbox": crop_bbox,
+                            }
+
+                        def gate_and_route(indices):
+                            """Crop + BioCLIP-embed every proposal once, then (from that one
+                            embedding) drop false positives and route bird vs wildlife.
+                            Applies the per-class ``max_bird_crops`` cap in detector-
+                            confidence order. Birds first, then wildlife (as before)."""
+                            stage_ctx["stage"] = "process_subjects"
+                            items = [extract_crop(i) for i in indices]
+                            birds, wild = [], []
+                            for it in items:
+                                stage_ctx["stage"] = "bioclip_embed"
+                                _t = time.perf_counter()
+                                it["embedding"] = self.sn_sam.run_with_resilience(
+                                    lambda _c=it["quality_crop"]: self.species_clf.embed(_c)[0]
+                                )
+                                self._timing_add("bioclip", _t)
+                                stage_ctx["stage"] = "gate_route"
+                                _t = time.perf_counter()
+                                score = self.animal_gate.animal_score(it["embedding"]) if self.animal_gate else 1.0
+                                it["animal_score"] = float(score)
+                                if self.animal_gate is not None and not self.animal_gate.keep_score(score, detection_threshold):
+                                    gate_stats["dropped"] += 1
+                                    self._timing_add("gate_route", _t)
+                                    continue
+                                it["route"] = self.species_clf.route(it["embedding"])
                                 self._timing_add("gate_route", _t)
-                                continue
-                            it["route"] = self.species_clf.route(it["embedding"])
-                            self._timing_add("gate_route", _t)
-                            if it["route"]["route"] == "wildlife":
-                                if wildlife_enabled and len(wild) < max_bird_crops:
-                                    wild.append(it)
-                            elif len(birds) < max_bird_crops:
-                                birds.append(it)
-                        return birds + wild
+                                if it["route"]["route"] == "wildlife":
+                                    if wildlife_enabled and len(wild) < max_bird_crops:
+                                        wild.append(it)
+                                elif len(birds) < max_bird_crops:
+                                    birds.append(it)
+                            return birds + wild
 
-                    subject_items = []
-                    if masks is not None and len(masks) > 0:
-                        subject_items = gate_and_route(list(range(len(pred_class))))
+                        subject_items = []
+                        if masks is not None and len(masks) > 0:
+                            subject_items = gate_and_route(list(range(len(pred_class))))
 
-                    if not subject_items:
+                        if not subject_items:
+                            if detection_cb:
+                                detection_cb(
+                                    {
+                                        "filename": raw_file,
+                                        "overlay": self._create_mask_overlay(img_small, None, None),
+                                        "bird_count": 0,
+                                    }
+                                )
+                            if crops_cb:
+                                crops_cb({"filename": raw_file, "crops": [], "confidences": []})
+                            if quality_cb:
+                                quality_cb({"filename": raw_file, "results": []})
+                            if species_cb:
+                                species_cb({"filename": raw_file, "results": []})
+                            if status_cb:
+                                status_cb(f"No detections in {raw_file}")
+                            stage_ctx["stage"] = "write_crop"
+                            _t_stage = time.perf_counter()
+                            crop_path = os.path.join(crop_dir, f"{os.path.splitext(raw_file)[0]}_crop_0.jpg")
+                            if export_jpeg_buf is not None:
+                                export_jpeg_buf.tofile(crop_path)
+                            else:
+                                _write_jpeg(
+                                    crop_path,
+                                    cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR),
+                                    jpeg_params,
+                                )
+                            # Store relative path for cross-platform compatibility
+                            crop_path_rel = os.path.relpath(crop_path, folder)
+                            h, w = img.shape[:2]
+                            fallback_crop = {
+                                "crop_index": 0,
+                                "crop_path": crop_path_rel,
+                                "detection_index": -1,
+                                "detection_confidence": 0.0,
+                                "species": "Unknown",
+                                "species_confidence": 0.0,
+                                "family": "Unknown",
+                                "family_confidence": 0.0,
+                                "quality": -1.0,
+                                "rating": 0,
+                                "exposure_correction": 0.0,
+                                "exposure_pipeline": entry.get("exposure_pipeline", "legacy_auto_bright_v1"),
+                                "exposure_subject_stops": 0.0,
+                                "exposure_meter_scale": float(entry.get("exposure_meter_scale", 1.0)),
+                                "bbox": {
+                                    "x_min": 0,
+                                    "x_max": int(w),
+                                    "y_min": 0,
+                                    "y_max": int(h),
+                                    "width": int(w),
+                                    "height": int(h),
+                                    "x_min_norm": 0.0,
+                                    "x_max_norm": 1.0,
+                                    "y_min_norm": 0.0,
+                                    "y_max_norm": 1.0,
+                                    "x_center_norm": 0.5,
+                                    "y_center_norm": 0.5,
+                                },
+                            }
+                            entry.update(
+                                {
+                                    "crop_path": crop_path_rel,
+                                    "crops_json": json.dumps([fallback_crop]),
+                                    "primary_crop_index": 0,
+                                }
+                            )
+                            _resolve_siglip_frame()
+                            stage_ctx["stage"] = "save_database"
+                            entry_df = pd.DataFrame([entry])
+                            if database.empty:
+                                # pandas deprecates concat with an all-empty frame; keep the
+                                # schema's column order and take the row directly.
+                                database = entry_df.reindex(
+                                    columns=database.columns.union(entry_df.columns, sort=False)
+                                )
+                            else:
+                                database = pd.concat([database, entry_df], ignore_index=True)
+                            self._save_database_soft(database, db_path, "save_database")
+                            if frame_store_effective is not None and frame_emb is not None:
+                                frame_store.put(raw_file, {0: frame_emb})
+                            self._timing_add("writes", _t_stage)
+                            if image_cb:
+                                image_cb(entry)
+                            errors.record_success()
+                            if progress_cb:
+                                progress_cb(idx + processed_count, total)
+                            continue
+
+                        # Detector confidences of the kept subjects (top 5).
+                        entry["detection_scores"] = json.dumps(
+                            [float(s) for s in sorted((it["confidence"] for it in subject_items), reverse=True)[:5]]
+                        )
+                        n_birds = sum(1 for it in subject_items if it["route"]["route"] == "bird")
                         if detection_cb:
                             detection_cb(
                                 {
                                     "filename": raw_file,
-                                    "overlay": self._create_mask_overlay(img_small, None, None),
-                                    "bird_count": 0,
+                                    "overlay": self._create_mask_overlay(
+                                        img_small, masks, [it["index"] for it in subject_items]
+                                    ),
+                                    "bird_count": n_birds,
                                 }
                             )
-                        if crops_cb:
-                            crops_cb({"filename": raw_file, "crops": [], "confidences": []})
-                        if quality_cb:
-                            quality_cb({"filename": raw_file, "results": []})
-                        if species_cb:
-                            species_cb({"filename": raw_file, "results": []})
-                        if status_cb:
-                            status_cb(f"No detections in {raw_file}")
+
+                        # Kick off async crop JPEG encoding immediately — quality_crop is
+                        # final & read-only, so all crop writes finish in parallel while
+                        # SigLIP + quality_v5 run below. Awaited before save_database / image_cb.
+                        base_name = os.path.splitext(raw_file)[0]
+                        pre_submitted_crops = False
+                        if io_pool is not None and subject_items:
+                            pre_submitted_crops = True
+                            for crop_idx, it in enumerate(subject_items):
+                                crop_img = it.get("quality_crop")
+                                if crop_img is None:
+                                    continue
+                                crop_path = os.path.join(crop_dir, f"{base_name}_crop_{crop_idx}.jpg")
+                                crop_write_futures.append(
+                                    io_pool.submit(_write_jpeg_rgb, crop_path, crop_img, jpeg_params)
+                                )
+
+                        # Ensure background siglip_frame finished before process_subject_items
+                        # touches self.siglip_img for crop embeddings.
+                        _resolve_siglip_frame()
+
+                        def process_subject_items(items):
+                            stage_ctx["stage"] = "process_subjects"
+                            if crops_cb:
+                                crops_cb(
+                                    {
+                                        "filename": raw_file,
+                                        "crops": [i["quality_crop"] for i in items],
+                                        "confidences": [i["confidence"] for i in items],
+                                    }
+                                )
+                            for item in items:
+                                route = item["route"]
+                                if route["route"] == "bird":
+                                    if species_detection_enabled:
+                                        species_result = self.species_clf.classify_embedding(item["embedding"])
+                                        labels = species_result["top_species_labels"]
+                                        scores = species_result["top_species_scores"]
+                                        fams = species_result["top_family_labels"]
+                                        fscores = species_result["top_family_scores"]
+                                        item["species"] = labels[0] if len(labels) else "Unknown"
+                                        item["species_confidence"] = float(scores[0]) if len(scores) else 0.0
+                                        item["family"] = fams[0] if len(fams) else "Unknown"
+                                        item["family_confidence"] = float(fscores[0]) if len(fscores) else 0.0
+                                    else:
+                                        item["species"] = "Unknown"
+                                        item["species_confidence"] = 0.0
+                                        item["family"] = "Unknown"
+                                        item["family_confidence"] = 0.0
+                                else:
+                                    # Same CSV semantics as the SpeciesNet path: title-cased
+                                    # common name, family "N/A" (wildlife families are never
+                                    # scene tags); the taxonomy goes in the crop record.
+                                    item["species"] = route["wildlife_label"] or "Unknown"
+                                    item["species_confidence"] = float(route["wildlife_confidence"])
+                                    item["family"] = "N/A"
+                                    item["family_confidence"] = 0.0
+                                item["exposure_correction"] = round(
+                                    float(item.get("total_stops", item["stops"])),
+                                    4,
+                                )
+                                sig_crop_fut = None
+                                if self.siglip_img is not None and io_pool is not None:
+                                    def _run_siglip_crop_bg(_c):
+                                        _t0 = time.perf_counter()
+                                        aux_lock_fn = getattr(self.sn_sam, "_get_aux_lock", None)
+                                        if callable(aux_lock_fn):
+                                            with aux_lock_fn():
+                                                emb = self.siglip_img.embed(_c)[0]
+                                        else:
+                                            emb = self.siglip_img.embed(_c)[0]
+                                        return emb, time.perf_counter() - _t0
+                                    sig_crop_fut = io_pool.submit(_run_siglip_crop_bg, item["quality_crop"])
+                                elif self.siglip_img is not None:
+                                    stage_ctx["stage"] = "siglip_crop"
+                                    _t = time.perf_counter()
+                                    try:
+                                        sig = self.sn_sam.run_with_resilience(
+                                            lambda _c=item["quality_crop"]: self.siglip_img.embed(_c)[0]
+                                        )
+                                        item["siglip_embedding"] = sig
+                                    except Exception as _sig_e:
+                                        siglip_errors[0] += 1
+                                        if siglip_errors[0] <= 3:
+                                            log_warning(
+                                                self._log_path,
+                                                f"[siglip] crop embed failed for {raw_file}: "
+                                                f"{type(_sig_e).__name__}: {_sig_e}",
+                                                stage="siglip_crop",
+                                            )
+                                    self._timing_add("siglip_crop", _t)
+                                stage_ctx["stage"] = "quality_score"
+                                _t = time.perf_counter()
+                                try:
+                                    q_v5 = float(self.quality_clf.classify(item["quality_crop"], item["quality_mask"]))
+                                except Exception:
+                                    if sig_crop_fut is not None:
+                                        try:
+                                            sig_crop_fut.result()
+                                        except Exception:
+                                            pass
+                                    raise
+                                self._timing_add("quality", _t)
+                                if sig_crop_fut is not None:
+                                    try:
+                                        sig, _sig_elapsed = sig_crop_fut.result()
+                                        item["siglip_embedding"] = sig
+                                        if "stage_times" not in self.__dict__:
+                                            self.stage_times, self.stage_counts = {}, {}
+                                        self.stage_times["siglip_crop"] = (
+                                            self.stage_times.get("siglip_crop", 0.0) + _sig_elapsed
+                                        )
+                                        self.stage_counts["siglip_crop"] = (
+                                            self.stage_counts.get("siglip_crop", 0) + 1
+                                        )
+                                    except Exception:
+                                        stage_ctx["stage"] = "siglip_crop"
+                                        _t = time.perf_counter()
+                                        try:
+                                            sig = self.sn_sam.run_with_resilience(
+                                                lambda _c=item["quality_crop"]: self.siglip_img.embed(_c)[0]
+                                            )
+                                            item["siglip_embedding"] = sig
+                                        except Exception as _sig_e:
+                                            siglip_errors[0] += 1
+                                            if siglip_errors[0] <= 3:
+                                                log_warning(
+                                                    self._log_path,
+                                                    f"[siglip] crop embed failed for {raw_file}: "
+                                                    f"{type(_sig_e).__name__}: {_sig_e}",
+                                                    stage="siglip_crop",
+                                                )
+                                        self._timing_add("siglip_crop", _t)
+                                item[quality.COLUMN] = round(q_v5, 6) if q_v5 >= 0 else -1.0
+                                quality_score = quality_adjust.apply_to_item(item, item[quality.COLUMN], adjust_levels)
+                                item["quality"] = quality_score
+                                item["rating"] = quality_to_rating(quality_score, rating_thresholds)
+                            if quality_cb:
+                                quality_cb(
+                                    {
+                                        "filename": raw_file,
+                                        "results": [
+                                            {"quality": i["quality"], "rating": i["rating"]} for i in items
+                                        ],
+                                    }
+                                )
+                            if species_cb:
+                                species_cb(
+                                    {
+                                        "filename": raw_file,
+                                        "results": [
+                                            {
+                                                "species": i["species"],
+                                                "species_confidence": i["species_confidence"],
+                                                "family": i["family"],
+                                                "family_confidence": i["family_confidence"],
+                                            }
+                                            for i in items
+                                        ],
+                                    }
+                                )
+                            return items
+
+                        crop_items_for_write = []
+                        primary_crop_index = 0
+                        img_h, img_w = img.shape[:2]
+
+                        if subject_items:
+                            subject_items = process_subject_items(subject_items)
+                            crop_data = [
+                                {
+                                    "index": i["index"],
+                                    "confidence": i["confidence"],
+                                    "species": i["species"],
+                                    "species_confidence": i["species_confidence"],
+                                    "family": i["family"],
+                                    "family_confidence": i["family_confidence"],
+                                    "quality": i["quality"],
+                                    "rating": i["rating"],
+                                    "quality_crop": i["quality_crop"],
+                                    "exposure_correction": i.get("exposure_correction", 0.0),
+                                    "exposure_pipeline": i.get("exposure_pipeline", "legacy_auto_bright_v1"),
+                                    "exposure_subject_stops": i.get("exposure_subject_stops", 0.0),
+                                    "exposure_meter_scale": i.get("exposure_meter_scale", 1.0),
+                                    "crop_bbox": i.get("crop_bbox"),
+                                    "embedding": i.get("embedding"),
+                                    "siglip_embedding": i.get("siglip_embedding"),
+                                    quality.COLUMN: i.get(quality.COLUMN, -1.0),
+                                    **quality_adjust.fields(i),
+                                    "animal_score": i.get("animal_score"),
+                                    "route": i.get("route"),
+                                }
+                                for i in subject_items
+                            ]
+                            primary_crop_index = int(np.argmax([b["quality"] for b in crop_data]))
+                            primary_row = crop_data[primary_crop_index]
+                            entry.update(
+                                {
+                                    "species": primary_row["species"],
+                                    "species_confidence": primary_row["species_confidence"],
+                                    "family": primary_row["family"],
+                                    "family_confidence": primary_row["family_confidence"],
+                                    "quality": primary_row["quality"],
+                                    "exposure_correction": primary_row["exposure_correction"],
+                                    "exposure_pipeline": primary_row["exposure_pipeline"],
+                                    "exposure_subject_stops": primary_row["exposure_subject_stops"],
+                                    "exposure_meter_scale": primary_row["exposure_meter_scale"],
+                                }
+                            )
+                            all_species = [b["species"] for b in crop_data]
+                            all_species_conf = [float(b["species_confidence"]) for b in crop_data]
+                            all_families = [b["family"] for b in crop_data]
+                            all_family_conf = [float(b["family_confidence"]) for b in crop_data]
+                            entry.update(
+                                {
+                                    "secondary_species_list": json.dumps(all_species),
+                                    "secondary_species_scores": json.dumps(all_species_conf),
+                                    "secondary_family_list": json.dumps(all_families),
+                                    "secondary_family_scores": json.dumps(all_family_conf),
+                                }
+                            )
+                            crop_items_for_write = crop_data
+                            # Release full-res buffers now that all crops are extracted as
+                            # self-contained uint8 arrays.  img_h/img_w are already scalars;
+                            # img_small is a separate 1200px array and is unaffected.
+                            noauto_linear = None
+                            img = np.zeros((1, 1, 3), dtype=np.uint8)
+                        else:
+                            if crops_cb:
+                                crops_cb({"filename": raw_file, "crops": [], "confidences": []})
+                            if quality_cb:
+                                quality_cb({"filename": raw_file, "results": []})
+                            if species_cb:
+                                species_cb({"filename": raw_file, "results": []})
+                            crop_items_for_write = [
+                                {
+                                    "index": -1,
+                                    "confidence": 0.0,
+                                    "species": entry.get("species", "Unknown"),
+                                    "species_confidence": entry.get("species_confidence", 0.0),
+                                    "family": entry.get("family", "Unknown"),
+                                    "family_confidence": entry.get("family_confidence", 0.0),
+                                    "quality": entry.get("quality", -1.0),
+                                    "rating": 0,
+                                    "quality_crop": img_small,
+                                    "exposure_correction": entry.get("exposure_correction", 0.0),
+                                    "exposure_pipeline": entry.get("exposure_pipeline", "legacy_auto_bright_v1"),
+                                    "exposure_subject_stops": entry.get("exposure_subject_stops", 0.0),
+                                    "exposure_meter_scale": entry.get("exposure_meter_scale", 1.0),
+                                    "crop_bbox": {
+                                        "x_min": 0,
+                                        "x_max": int(img_w),
+                                        "y_min": 0,
+                                        "y_max": int(img_h),
+                                        "width": int(img_w),
+                                        "height": int(img_h),
+                                        "x_min_norm": 0.0,
+                                        "x_max_norm": 1.0,
+                                        "y_min_norm": 0.0,
+                                        "y_max_norm": 1.0,
+                                        "x_center_norm": 0.5,
+                                        "y_center_norm": 0.5,
+                                    },
+                                }
+                            ]
+                            primary_crop_index = 0
+
                         stage_ctx["stage"] = "write_crop"
-                        _t_stage = time.perf_counter()
-                        crop_path = os.path.join(crop_dir, f"{os.path.splitext(raw_file)[0]}_crop_0.jpg")
-                        _write_jpeg(
-                            crop_path,
-                            cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR),
-                            jpeg_params,
-                        )
-                        # Store relative path for cross-platform compatibility
-                        crop_path_rel = os.path.relpath(crop_path, folder)
-                        h, w = img.shape[:2]
-                        fallback_crop = {
-                            "crop_index": 0,
-                            "crop_path": crop_path_rel,
-                            "detection_index": -1,
-                            "detection_confidence": 0.0,
-                            "species": "Unknown",
-                            "species_confidence": 0.0,
-                            "family": "Unknown",
-                            "family_confidence": 0.0,
-                            "quality": -1.0,
-                            "rating": 0,
-                            "exposure_correction": 0.0,
-                            "exposure_pipeline": entry.get("exposure_pipeline", "legacy_auto_bright_v1"),
-                            "exposure_subject_stops": 0.0,
-                            "exposure_meter_scale": float(entry.get("exposure_meter_scale", 1.0)),
-                            "bbox": {
+                        _t_writes = time.perf_counter()
+                        serialized_crops = []
+                        for crop_idx, crop_item in enumerate(crop_items_for_write):
+                            crop_img = crop_item.get("quality_crop")
+                            if crop_img is None:
+                                continue
+                            crop_path = os.path.join(crop_dir, f"{base_name}_crop_{crop_idx}.jpg")
+                            if not pre_submitted_crops:
+                                _write_jpeg(
+                                    crop_path,
+                                    cv2.cvtColor(crop_img, cv2.COLOR_RGB2BGR),
+                                    jpeg_params,
+                                )
+                            crop_path_rel = os.path.relpath(crop_path, folder)
+                            bbox = crop_item.get("crop_bbox") or {
                                 "x_min": 0,
-                                "x_max": int(w),
+                                "x_max": int(img_w),
                                 "y_min": 0,
-                                "y_max": int(h),
-                                "width": int(w),
-                                "height": int(h),
+                                "y_max": int(img_h),
+                                "width": int(img_w),
+                                "height": int(img_h),
                                 "x_min_norm": 0.0,
                                 "x_max_norm": 1.0,
                                 "y_min_norm": 0.0,
                                 "y_max_norm": 1.0,
                                 "x_center_norm": 0.5,
                                 "y_center_norm": 0.5,
-                            },
-                        }
+                            }
+                            serialized_crops.append(
+                                {
+                                    "crop_index": int(crop_idx),
+                                    "crop_path": crop_path_rel,
+                                    "detection_index": int(crop_item.get("index", -1)),
+                                    "detection_confidence": float(crop_item.get("confidence", 0.0)),
+                                    "species": str(crop_item.get("species", "Unknown") or "Unknown"),
+                                    "species_confidence": float(crop_item.get("species_confidence", 0.0)),
+                                    "family": str(crop_item.get("family", "Unknown") or "Unknown"),
+                                    "family_confidence": float(crop_item.get("family_confidence", 0.0)),
+                                    "quality": float(crop_item.get("quality", -1.0)),
+                                    quality.COLUMN: float(crop_item.get(quality.COLUMN, -1.0)),
+                                    **quality_adjust.fields(crop_item),
+                                    "rating": int(crop_item.get("rating", 0)),
+                                    "exposure_correction": float(crop_item.get("exposure_correction", 0.0)),
+                                    "exposure_pipeline": str(crop_item.get("exposure_pipeline", "legacy_auto_bright_v1") or "legacy_auto_bright_v1"),
+                                    "exposure_subject_stops": float(crop_item.get("exposure_subject_stops", 0.0)),
+                                    "exposure_meter_scale": float(crop_item.get("exposure_meter_scale", 1.0)),
+                                    "bbox": {
+                                        "x_min": int(bbox.get("x_min", 0)),
+                                        "x_max": int(bbox.get("x_max", img_w)),
+                                        "y_min": int(bbox.get("y_min", 0)),
+                                        "y_max": int(bbox.get("y_max", img_h)),
+                                        "width": int(bbox.get("width", img_w)),
+                                        "height": int(bbox.get("height", img_h)),
+                                        "x_min_norm": float(bbox.get("x_min_norm", 0.0)),
+                                        "x_max_norm": float(bbox.get("x_max_norm", 1.0)),
+                                        "y_min_norm": float(bbox.get("y_min_norm", 0.0)),
+                                        "y_max_norm": float(bbox.get("y_max_norm", 1.0)),
+                                        "x_center_norm": float(bbox.get("x_center_norm", 0.5)),
+                                        "y_center_norm": float(bbox.get("y_center_norm", 0.5)),
+                                    },
+                                }
+                            )
+                            _route = crop_item.get("route") or {}
+                            if crop_item.get("animal_score") is not None:
+                                serialized_crops[-1]["animal_score"] = round(float(crop_item["animal_score"]), 4)
+                            if _route:
+                                serialized_crops[-1]["subject"] = str(_route.get("route", "bird"))
+                                serialized_crops[-1]["bird_prob"] = round(float(_route.get("bird_prob", 1.0)), 4)
+                                if _route.get("route") == "wildlife":
+                                    serialized_crops[-1]["wildlife_scientific"] = str(_route.get("wildlife_scientific") or "")
+                                    serialized_crops[-1]["wildlife_family"] = str(_route.get("wildlife_family") or "")
+                                    serialized_crops[-1]["wildlife_class"] = str(_route.get("wildlife_class") or "")
+
+                        # Wait for all async crop JPEGs to land on disk BEFORE saving DB or firing image_cb.
+                        for _cf in crop_write_futures:
+                            _cf.result()
+                        crop_write_futures.clear()
+
+                        if not serialized_crops:
+                            raise RuntimeError("No crop records generated for image")
+
+                        primary_crop_index = int(np.clip(primary_crop_index, 0, len(serialized_crops) - 1))
+                        primary_crop = serialized_crops[primary_crop_index]
                         entry.update(
                             {
-                                "crop_path": crop_path_rel,
-                                "crops_json": json.dumps([fallback_crop]),
-                                "primary_crop_index": 0,
+                                "species": primary_crop["species"],
+                                "species_confidence": primary_crop["species_confidence"],
+                                "family": primary_crop["family"],
+                                "family_confidence": primary_crop["family_confidence"],
+                                "quality": primary_crop["quality"],
+                                "exposure_correction": primary_crop["exposure_correction"],
+                                "exposure_pipeline": primary_crop.get("exposure_pipeline", "legacy_auto_bright_v1"),
+                                "exposure_subject_stops": primary_crop.get("exposure_subject_stops", 0.0),
+                                "exposure_meter_scale": primary_crop.get("exposure_meter_scale", 1.0),
+                                "crop_path": primary_crop["crop_path"],
+                                "crops_json": json.dumps(serialized_crops),
+                                "primary_crop_index": primary_crop_index,
+                                quality.COLUMN: primary_crop.get(quality.COLUMN, -1.0),
                             }
                         )
+
                         stage_ctx["stage"] = "save_database"
                         entry_df = pd.DataFrame([entry])
                         if database.empty:
@@ -1771,471 +2551,165 @@ class AnalysisPipeline:
                         else:
                             database = pd.concat([database, entry_df], ignore_index=True)
                         self._save_database_soft(database, db_path, "save_database")
+                        # Never raises: embeddings are a best-effort sidecar.
+                        emb_store.put(
+                            raw_file,
+                            {
+                                int(c): it.get("embedding")
+                                for c, it in enumerate(crop_items_for_write)
+                                if it.get("embedding") is not None
+                            },
+                        )
+                        sig_crop_store.put(
+                            raw_file,
+                            {
+                                int(c): it.get("siglip_embedding")
+                                for c, it in enumerate(crop_items_for_write)
+                                if it.get("siglip_embedding") is not None
+                            },
+                        )
                         if frame_store_effective is not None and frame_emb is not None:
                             frame_store.put(raw_file, {0: frame_emb})
-                        self._timing_add("writes", _t_stage)
+                        self._timing_add("writes", _t_writes)
+
                         if image_cb:
                             image_cb(entry)
-                        errors.record_success()
-                        if progress_cb:
-                            progress_cb(idx + processed_count, total)
-                        continue
 
-                    # Detector confidences of the kept subjects (top 5).
-                    entry["detection_scores"] = json.dumps(
-                        [float(s) for s in sorted((it["confidence"] for it in subject_items), reverse=True)[:5]]
-                    )
-                    n_birds = sum(1 for it in subject_items if it["route"]["route"] == "bird")
-                    if detection_cb:
-                        detection_cb(
-                            {
-                                "filename": raw_file,
-                                "overlay": self._create_mask_overlay(
-                                    img_small, masks, [it["index"] for it in subject_items]
-                                ),
-                                "bird_count": n_birds,
-                            }
-                        )
-
-                    def process_subject_items(items):
-                        stage_ctx["stage"] = "process_subjects"
-                        if crops_cb:
-                            crops_cb(
-                                {
-                                    "filename": raw_file,
-                                    "crops": [i["quality_crop"] for i in items],
-                                    "confidences": [i["confidence"] for i in items],
-                                }
-                            )
-                        for item in items:
-                            route = item["route"]
-                            if route["route"] == "bird":
-                                if species_detection_enabled:
-                                    species_result = self.species_clf.classify_embedding(item["embedding"])
-                                    labels = species_result["top_species_labels"]
-                                    scores = species_result["top_species_scores"]
-                                    fams = species_result["top_family_labels"]
-                                    fscores = species_result["top_family_scores"]
-                                    item["species"] = labels[0] if len(labels) else "Unknown"
-                                    item["species_confidence"] = float(scores[0]) if len(scores) else 0.0
-                                    item["family"] = fams[0] if len(fams) else "Unknown"
-                                    item["family_confidence"] = float(fscores[0]) if len(fscores) else 0.0
-                                else:
-                                    item["species"] = "Unknown"
-                                    item["species_confidence"] = 0.0
-                                    item["family"] = "Unknown"
-                                    item["family_confidence"] = 0.0
-                            else:
-                                # Same CSV semantics as the SpeciesNet path: title-cased
-                                # common name, family "N/A" (wildlife families are never
-                                # scene tags); the taxonomy goes in the crop record.
-                                item["species"] = route["wildlife_label"] or "Unknown"
-                                item["species_confidence"] = float(route["wildlife_confidence"])
-                                item["family"] = "N/A"
-                                item["family_confidence"] = 0.0
-                            item["exposure_correction"] = round(
-                                float(item.get("total_stops", item["stops"])),
-                                4,
-                            )
-                            if self.siglip_img is not None:
-                                stage_ctx["stage"] = "siglip_crop"
-                                _t = time.perf_counter()
-                                try:
-                                    sig = self.sn_sam.run_with_resilience(
-                                        lambda _c=item["quality_crop"]: self.siglip_img.embed(_c)[0]
-                                    )
-                                    item["siglip_embedding"] = sig
-                                except Exception as _sig_e:
-                                    siglip_errors[0] += 1
-                                    if siglip_errors[0] <= 3:
-                                        log_warning(
-                                            self._log_path,
-                                            f"[siglip] crop embed failed for {raw_file}: "
-                                            f"{type(_sig_e).__name__}: {_sig_e}",
-                                            stage="siglip_crop",
-                                        )
-                                self._timing_add("siglip_crop", _t)
-                            stage_ctx["stage"] = "quality_score"
-                            _t = time.perf_counter()
-                            q_v5 = float(self.quality_clf.classify(item["quality_crop"], item["quality_mask"]))
-                            self._timing_add("quality", _t)
-                            item[quality.COLUMN] = round(q_v5, 6) if q_v5 >= 0 else -1.0
-                            quality_score = quality_adjust.apply_to_item(item, item[quality.COLUMN], adjust_levels)
-                            item["quality"] = quality_score
-                            item["rating"] = quality_to_rating(quality_score, rating_thresholds)
-                        if quality_cb:
-                            quality_cb(
-                                {
-                                    "filename": raw_file,
-                                    "results": [
-                                        {"quality": i["quality"], "rating": i["rating"]} for i in items
-                                    ],
-                                }
-                            )
-                        if species_cb:
-                            species_cb(
-                                {
-                                    "filename": raw_file,
-                                    "results": [
-                                        {
-                                            "species": i["species"],
-                                            "species_confidence": i["species_confidence"],
-                                            "family": i["family"],
-                                            "family_confidence": i["family_confidence"],
-                                        }
-                                        for i in items
-                                    ],
-                                }
-                            )
-                        return items
-
-                    crop_items_for_write = []
-                    primary_crop_index = 0
-                    img_h, img_w = img.shape[:2]
-
-                    if subject_items:
-                        subject_items = process_subject_items(subject_items)
-                        crop_data = [
-                            {
-                                "index": i["index"],
-                                "confidence": i["confidence"],
-                                "species": i["species"],
-                                "species_confidence": i["species_confidence"],
-                                "family": i["family"],
-                                "family_confidence": i["family_confidence"],
-                                "quality": i["quality"],
-                                "rating": i["rating"],
-                                "quality_crop": i["quality_crop"],
-                                "exposure_correction": i.get("exposure_correction", 0.0),
-                                "exposure_pipeline": i.get("exposure_pipeline", "legacy_auto_bright_v1"),
-                                "exposure_subject_stops": i.get("exposure_subject_stops", 0.0),
-                                "exposure_meter_scale": i.get("exposure_meter_scale", 1.0),
-                                "crop_bbox": i.get("crop_bbox"),
-                                "embedding": i.get("embedding"),
-                                "siglip_embedding": i.get("siglip_embedding"),
-                                quality.COLUMN: i.get(quality.COLUMN, -1.0),
-                                **quality_adjust.fields(i),
-                                "animal_score": i.get("animal_score"),
-                                "route": i.get("route"),
-                            }
-                            for i in subject_items
-                        ]
-                        primary_crop_index = int(np.argmax([b["quality"] for b in crop_data]))
-                        primary_row = crop_data[primary_crop_index]
-                        entry.update(
-                            {
-                                "species": primary_row["species"],
-                                "species_confidence": primary_row["species_confidence"],
-                                "family": primary_row["family"],
-                                "family_confidence": primary_row["family_confidence"],
-                                "quality": primary_row["quality"],
-                                "exposure_correction": primary_row["exposure_correction"],
-                                "exposure_pipeline": primary_row["exposure_pipeline"],
-                                "exposure_subject_stops": primary_row["exposure_subject_stops"],
-                                "exposure_meter_scale": primary_row["exposure_meter_scale"],
-                            }
-                        )
-                        all_species = [b["species"] for b in crop_data]
-                        all_species_conf = [float(b["species_confidence"]) for b in crop_data]
-                        all_families = [b["family"] for b in crop_data]
-                        all_family_conf = [float(b["family_confidence"]) for b in crop_data]
-                        entry.update(
-                            {
-                                "secondary_species_list": json.dumps(all_species),
-                                "secondary_species_scores": json.dumps(all_species_conf),
-                                "secondary_family_list": json.dumps(all_families),
-                                "secondary_family_scores": json.dumps(all_family_conf),
-                            }
-                        )
-                        crop_items_for_write = crop_data
-                        # Release full-res buffers now that all crops are extracted as
-                        # self-contained uint8 arrays.  img_h/img_w are already scalars;
-                        # img_small is a separate 1200px array and is unaffected.
-                        noauto_linear = None
-                        img = np.zeros((1, 1, 3), dtype=np.uint8)
-                    else:
-                        if crops_cb:
-                            crops_cb({"filename": raw_file, "crops": [], "confidences": []})
-                        if quality_cb:
-                            quality_cb({"filename": raw_file, "results": []})
-                        if species_cb:
-                            species_cb({"filename": raw_file, "results": []})
-                        crop_items_for_write = [
-                            {
-                                "index": -1,
-                                "confidence": 0.0,
-                                "species": entry.get("species", "Unknown"),
-                                "species_confidence": entry.get("species_confidence", 0.0),
-                                "family": entry.get("family", "Unknown"),
-                                "family_confidence": entry.get("family_confidence", 0.0),
-                                "quality": entry.get("quality", -1.0),
-                                "rating": 0,
-                                "quality_crop": img_small,
-                                "exposure_correction": entry.get("exposure_correction", 0.0),
-                                "exposure_pipeline": entry.get("exposure_pipeline", "legacy_auto_bright_v1"),
-                                "exposure_subject_stops": entry.get("exposure_subject_stops", 0.0),
-                                "exposure_meter_scale": entry.get("exposure_meter_scale", 1.0),
-                                "crop_bbox": {
-                                    "x_min": 0,
-                                    "x_max": int(img_w),
-                                    "y_min": 0,
-                                    "y_max": int(img_h),
-                                    "width": int(img_w),
-                                    "height": int(img_h),
-                                    "x_min_norm": 0.0,
-                                    "x_max_norm": 1.0,
-                                    "y_min_norm": 0.0,
-                                    "y_max_norm": 1.0,
-                                    "x_center_norm": 0.5,
-                                    "y_center_norm": 0.5,
-                                },
-                            }
-                        ]
-                        primary_crop_index = 0
-
-                    stage_ctx["stage"] = "write_crop"
-                    _t_writes = time.perf_counter()
-                    serialized_crops = []
-                    base_name = os.path.splitext(raw_file)[0]
-                    for crop_idx, crop_item in enumerate(crop_items_for_write):
-                        crop_img = crop_item.get("quality_crop")
-                        if crop_img is None:
-                            continue
-                        crop_path = os.path.join(crop_dir, f"{base_name}_crop_{crop_idx}.jpg")
-                        _write_jpeg(
-                            crop_path,
-                            cv2.cvtColor(crop_img, cv2.COLOR_RGB2BGR),
-                            jpeg_params,
-                        )
-                        crop_path_rel = os.path.relpath(crop_path, folder)
-                        bbox = crop_item.get("crop_bbox") or {
-                            "x_min": 0,
-                            "x_max": int(img_w),
-                            "y_min": 0,
-                            "y_max": int(img_h),
-                            "width": int(img_w),
-                            "height": int(img_h),
-                            "x_min_norm": 0.0,
-                            "x_max_norm": 1.0,
-                            "y_min_norm": 0.0,
-                            "y_max_norm": 1.0,
-                            "x_center_norm": 0.5,
-                            "y_center_norm": 0.5,
-                        }
-                        serialized_crops.append(
-                            {
-                                "crop_index": int(crop_idx),
-                                "crop_path": crop_path_rel,
-                                "detection_index": int(crop_item.get("index", -1)),
-                                "detection_confidence": float(crop_item.get("confidence", 0.0)),
-                                "species": str(crop_item.get("species", "Unknown") or "Unknown"),
-                                "species_confidence": float(crop_item.get("species_confidence", 0.0)),
-                                "family": str(crop_item.get("family", "Unknown") or "Unknown"),
-                                "family_confidence": float(crop_item.get("family_confidence", 0.0)),
-                                "quality": float(crop_item.get("quality", -1.0)),
-                                quality.COLUMN: float(crop_item.get(quality.COLUMN, -1.0)),
-                                **quality_adjust.fields(crop_item),
-                                "rating": int(crop_item.get("rating", 0)),
-                                "exposure_correction": float(crop_item.get("exposure_correction", 0.0)),
-                                "exposure_pipeline": str(crop_item.get("exposure_pipeline", "legacy_auto_bright_v1") or "legacy_auto_bright_v1"),
-                                "exposure_subject_stops": float(crop_item.get("exposure_subject_stops", 0.0)),
-                                "exposure_meter_scale": float(crop_item.get("exposure_meter_scale", 1.0)),
-                                "bbox": {
-                                    "x_min": int(bbox.get("x_min", 0)),
-                                    "x_max": int(bbox.get("x_max", img_w)),
-                                    "y_min": int(bbox.get("y_min", 0)),
-                                    "y_max": int(bbox.get("y_max", img_h)),
-                                    "width": int(bbox.get("width", img_w)),
-                                    "height": int(bbox.get("height", img_h)),
-                                    "x_min_norm": float(bbox.get("x_min_norm", 0.0)),
-                                    "x_max_norm": float(bbox.get("x_max_norm", 1.0)),
-                                    "y_min_norm": float(bbox.get("y_min_norm", 0.0)),
-                                    "y_max_norm": float(bbox.get("y_max_norm", 1.0)),
-                                    "x_center_norm": float(bbox.get("x_center_norm", 0.5)),
-                                    "y_center_norm": float(bbox.get("y_center_norm", 0.5)),
-                                },
-                            }
-                        )
-                        _route = crop_item.get("route") or {}
-                        if crop_item.get("animal_score") is not None:
-                            serialized_crops[-1]["animal_score"] = round(float(crop_item["animal_score"]), 4)
-                        if _route:
-                            serialized_crops[-1]["subject"] = str(_route.get("route", "bird"))
-                            serialized_crops[-1]["bird_prob"] = round(float(_route.get("bird_prob", 1.0)), 4)
-                            if _route.get("route") == "wildlife":
-                                serialized_crops[-1]["wildlife_scientific"] = str(_route.get("wildlife_scientific") or "")
-                                serialized_crops[-1]["wildlife_family"] = str(_route.get("wildlife_family") or "")
-                                serialized_crops[-1]["wildlife_class"] = str(_route.get("wildlife_class") or "")
-
-                    if not serialized_crops:
-                        raise RuntimeError("No crop records generated for image")
-
-                    primary_crop_index = int(np.clip(primary_crop_index, 0, len(serialized_crops) - 1))
-                    primary_crop = serialized_crops[primary_crop_index]
-                    entry.update(
-                        {
-                            "species": primary_crop["species"],
-                            "species_confidence": primary_crop["species_confidence"],
-                            "family": primary_crop["family"],
-                            "family_confidence": primary_crop["family_confidence"],
-                            "quality": primary_crop["quality"],
-                            "exposure_correction": primary_crop["exposure_correction"],
-                            "exposure_pipeline": primary_crop.get("exposure_pipeline", "legacy_auto_bright_v1"),
-                            "exposure_subject_stops": primary_crop.get("exposure_subject_stops", 0.0),
-                            "exposure_meter_scale": primary_crop.get("exposure_meter_scale", 1.0),
-                            "crop_path": primary_crop["crop_path"],
-                            "crops_json": json.dumps(serialized_crops),
-                            "primary_crop_index": primary_crop_index,
-                            quality.COLUMN: primary_crop.get(quality.COLUMN, -1.0),
-                        }
-                    )
-
-                    stage_ctx["stage"] = "save_database"
-                    entry_df = pd.DataFrame([entry])
-                    if database.empty:
-                        # pandas deprecates concat with an all-empty frame; keep the
-                        # schema's column order and take the row directly.
-                        database = entry_df.reindex(
-                            columns=database.columns.union(entry_df.columns, sort=False)
-                        )
-                    else:
-                        database = pd.concat([database, entry_df], ignore_index=True)
-                    self._save_database_soft(database, db_path, "save_database")
-                    # Never raises: embeddings are a best-effort sidecar.
-                    emb_store.put(
-                        raw_file,
-                        {
-                            int(c): it.get("embedding")
-                            for c, it in enumerate(crop_items_for_write)
-                            if it.get("embedding") is not None
-                        },
-                    )
-                    sig_crop_store.put(
-                        raw_file,
-                        {
-                            int(c): it.get("siglip_embedding")
-                            for c, it in enumerate(crop_items_for_write)
-                            if it.get("siglip_embedding") is not None
-                        },
-                    )
-                    if frame_store_effective is not None and frame_emb is not None:
-                        frame_store.put(raw_file, {0: frame_emb})
-                    self._timing_add("writes", _t_writes)
-
-                    if image_cb:
-                        image_cb(entry)
-
-                    if status_cb:
-                        _q = entry.get('quality', -1)
-                        _display_q = f"{float(_q):.3f}" if _q not in (None, 'N/A', -1) else '—'
-                        _suffix = " [⚠ preview fallback]" if used_preview_fallback else ""
-                        status_cb(
-                            f"Processed {raw_file}: {entry['species']} Q={_display_q}"
-                            f" ({idx + processed_count}/{total}){_suffix}"
-                        )
-                except Exception as e:
-                    # A device-lost error that reached here is not this
-                    # image's fault: don't record an Error row; stop so the
-                    # image is retried by the next process.
-                    if stop_on_gpu_loss and is_device_lost(e) and self._gpu_in_use():
-                        self._record_gpu_lost(raw_file, str(e), status_cb)
-                        return
-                    frame_failed = True
-                    log_exception(
-                        self._log_path,
-                        e,
-                        stage=stage_ctx["stage"],
-                        context={
-                            "file": raw_file,
-                            "folder": folder,
-                            "image_path": image_path,
-                            "analyzer": analyzer_name,
-                        },
-                    )
-                    # Mirror the full traceback into the runtime stderr log.
-                    # ``log_exception`` already records it in the per-folder
-                    # JSON, but bug reports usually attach only the runtime
-                    # tail — without this line the user-visible payload is
-                    # just ``str(e)`` and the originating library/call is
-                    # invisible.
-                    _error(
-                        f"[queue:{os.path.basename(folder)}] {raw_file}"
-                        f" stage={stage_ctx['stage']}"
-                        f" {type(e).__name__}: {e}\n{traceback.format_exc()}"
-                    )
-                    if error_cb:
-                        error_cb(raw_file, e)
-                    if status_cb:
-                        status_cb(f"Error {raw_file}: {e}")
-                    entry["scene_count"] = scene_count
-                    entry["species"] = "Error"
-                    entry["similar"] = False
-                    entry_df = pd.DataFrame([entry])
-                    if database.empty:
-                        # pandas deprecates concat with an all-empty frame; keep the
-                        # schema's column order and take the row directly.
-                        database = entry_df.reindex(
-                            columns=database.columns.union(entry_df.columns, sort=False)
-                        )
-                    else:
-                        database = pd.concat([database, entry_df], ignore_index=True)
-                    # Must not raise: this is already the error path, and an
-                    # escaping exception here has no handler left and would end
-                    # the run while reporting the wrong cause.
-                    self._save_database_soft(database, db_path, "save_error_entry")
-                    stop_run = errors.record_error(decode_error=decoded["error"] is not None)
-                    self.error_count = errors.total
-                    if stop_run:
-                        self.error_stop = {
-                            "consecutive": errors.streak,
-                            "total_errors": errors.total,
-                            "last_file": raw_file,
-                            "last_error": f"{type(e).__name__}: {e}"[:500],
-                        }
-                        _error(
-                            f"[pipeline] Stopping after {errors.streak} consecutive errored "
-                            f"frames (last: {raw_file})"
-                        )
-                        log_event(
-                            self._log_path,
-                            {"level": "error", "event": "consecutive_error_stop", **self.error_stop},
-                        )
                         if status_cb:
+                            _q = entry.get('quality', -1)
+                            _display_q = f"{float(_q):.3f}" if _q not in (None, 'N/A', -1) else '—'
+                            _suffix = " [⚠ preview fallback]" if used_preview_fallback else ""
                             status_cb(
-                                f"Stopped after {errors.streak} frames in a row failed "
-                                f"(last: {raw_file}). Progress is saved."
+                                f"Processed {raw_file}: {entry['species']} Q={_display_q}"
+                                f" ({idx + processed_count}/{total}){_suffix}"
                             )
-                        return
-                    time.sleep(2)
+                    except Exception as e:
+                        # Drain any in-flight per-image futures before error handling / next image.
+                        if siglip_frame_fut is not None:
+                            try:
+                                siglip_frame_fut.result()
+                            except Exception:
+                                pass
+                            siglip_frame_fut = None
+                        for _cf in crop_write_futures:
+                            try:
+                                _cf.result()
+                            except Exception:
+                                pass
+                        crop_write_futures.clear()
 
-                if not frame_failed:
-                    errors.record_success()
+                        # A device-lost error that reached here is not this
+                        # image's fault: don't record an Error row; stop so the
+                        # image is retried by the next process.
+                        if stop_on_gpu_loss and is_device_lost(e) and self._gpu_in_use():
+                            self._record_gpu_lost(raw_file, str(e), status_cb)
+                            return
+                        frame_failed = True
+                        log_exception(
+                            self._log_path,
+                            e,
+                            stage=stage_ctx["stage"],
+                            context={
+                                "file": raw_file,
+                                "folder": folder,
+                                "image_path": image_path,
+                                "analyzer": analyzer_name,
+                            },
+                        )
+                        # Mirror the full traceback into the runtime stderr log.
+                        # ``log_exception`` already records it in the per-folder
+                        # JSON, but bug reports usually attach only the runtime
+                        # tail — without this line the user-visible payload is
+                        # just ``str(e)`` and the originating library/call is
+                        # invisible.
+                        _error(
+                            f"[queue:{os.path.basename(folder)}] {raw_file}"
+                            f" stage={stage_ctx['stage']}"
+                            f" {type(e).__name__}: {e}\n{traceback.format_exc()}"
+                        )
+                        if error_cb:
+                            error_cb(raw_file, e)
+                        if status_cb:
+                            status_cb(f"Error {raw_file}: {e}")
+                        entry["scene_count"] = scene_count
+                        entry["species"] = "Error"
+                        entry["similar"] = False
+                        entry_df = pd.DataFrame([entry])
+                        if database.empty:
+                            # pandas deprecates concat with an all-empty frame; keep the
+                            # schema's column order and take the row directly.
+                            database = entry_df.reindex(
+                                columns=database.columns.union(entry_df.columns, sort=False)
+                            )
+                        else:
+                            database = pd.concat([database, entry_df], ignore_index=True)
+                        # Must not raise: this is already the error path, and an
+                        # escaping exception here has no handler left and would end
+                        # the run while reporting the wrong cause.
+                        self._save_database_soft(database, db_path, "save_error_entry")
+                        stop_run = errors.record_error(decode_error=decoded["error"] is not None)
+                        self.error_count = errors.total
+                        if stop_run:
+                            self.error_stop = {
+                                "consecutive": errors.streak,
+                                "total_errors": errors.total,
+                                "last_file": raw_file,
+                                "last_error": f"{type(e).__name__}: {e}"[:500],
+                            }
+                            _error(
+                                f"[pipeline] Stopping after {errors.streak} consecutive errored "
+                                f"frames (last: {raw_file})"
+                            )
+                            log_event(
+                                self._log_path,
+                                {"level": "error", "event": "consecutive_error_stop", **self.error_stop},
+                            )
+                            if status_cb:
+                                status_cb(
+                                    f"Stopped after {errors.streak} frames in a row failed "
+                                    f"(last: {raw_file}). Progress is saved."
+                                )
+                            return
+                        time.sleep(2)
 
-                if progress_cb:
-                    progress_cb(idx + processed_count, total)
+                    if not frame_failed:
+                        errors.record_success()
 
-                # Explicitly clear large temporary variables after each image
-                # so that pausing between images doesn't retain large buffers.
-                # raw_obj is owned by _decode_image (closed there); not present here.
+                    if progress_cb:
+                        progress_cb(idx + processed_count, total)
+
+                    # Explicitly clear large temporary variables after each image
+                    # so that pausing between images doesn't retain large buffers.
+                    # raw_obj is owned by _decode_image (closed there); not present here.
+                    try:
+                        try: del masks
+                        except Exception: pass
+                        try: del pred_boxes
+                        except Exception: pass
+                        try: del pred_class
+                        except Exception: pass
+                        try: del pred_score
+                        except Exception: pass
+                        try: del img
+                        except Exception: pass
+                        try: del crop_img
+                        except Exception: pass
+                        try: del items
+                        except Exception: pass
+                        try: del subject_items
+                        except Exception: pass
+                    except Exception:
+                        pass
+            finally:
                 try:
-                    try: del masks
-                    except Exception: pass
-                    try: del pred_boxes
-                    except Exception: pass
-                    try: del pred_class
-                    except Exception: pass
-                    try: del pred_score
-                    except Exception: pass
-                    try: del img
-                    except Exception: pass
-                    try: del crop_img
-                    except Exception: pass
-                    try: del items
-                    except Exception: pass
-                    try: del subject_items
-                    except Exception: pass
+                    stage_iter.close()
                 except Exception:
                     pass
+                if io_pool is not None:
+                    io_pool.shutdown(wait=True)
+                self._decode_thumb_max_width = None
+                self._decode_jpeg_params = None
+                self._decode_prepare_detector = False
 
             # === Post-analysis: persist database + audit-trail metadata + scene grouping ===
             stage_ctx["stage"] = "post_analysis_normalization"

@@ -46,9 +46,8 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # module and its bundled shared libs so the frozen app can import it.
 tmp_ret = collect_all('pyexiv2')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-# Native CoreML MLProgram runtime for Apple Silicon GPU/ANE acceleration
-tmp_ret = collect_all('coremltools')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+# Native CoreML MLProgram runtime uses macOS CoreML.framework directly via ctypes
+# (GIL-free, zero runtime dependency on coremltools/sympy/networkx).
 # optree removed: was a transitive dependency of torch via speciesnet (now eliminated)
 
 # After your datas definition, add:
@@ -79,7 +78,7 @@ a = Analysis(
     # Store storefront, which a direct-download build has no notion of.
     # api_bridge.get_support_url() short-circuits on dist_channel before ever
     # reaching it, so the DMG always gets the full /support-me page.
-    excludes=['AuthenticationServices', 'StoreKit', 'torch', 'torchvision', 'onnx', 'onnx2torch', 'pytest'],
+    excludes=['AuthenticationServices', 'StoreKit', 'torch', 'torchvision', 'onnx', 'onnx2torch', 'coremltools', 'sympy', 'networkx', 'pytest'],
     noarchive=False,
     optimize=0,
 )

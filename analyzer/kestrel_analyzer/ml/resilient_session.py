@@ -152,6 +152,18 @@ class ResilientOnnxSession:
         MLProgram (.mlpackage) over ORT's fragmented CoreMLExecutionProvider."""
         if not getattr(self._coord, "effective_use_gpu", False):
             return False
+        if getattr(self._coord, "dml_lost", False):
+            return False
+        try:
+            from . import provider_coordinator as _pc
+            ep_names = [
+                p[0] if isinstance(p, (tuple, list)) else p
+                for p in _pc.gpu_providers()
+            ]
+            if "CoreMLExecutionProvider" not in ep_names:
+                return False
+        except Exception:
+            return False
         try:
             from . import coreml_backend
             sess = coreml_backend.try_build_session(self._path, kind=self._kind)
