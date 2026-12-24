@@ -46,6 +46,7 @@
     ],
     software: [
       { name: 'ONNX Runtime', by: 'Microsoft', licence: 'MIT', url: 'https://onnxruntime.ai/' },
+      { name: 'Core ML Tools', by: 'Apple', licence: 'BSD-3-Clause', url: 'https://github.com/apple/coremltools' },
       { name: 'pywebview', by: 'Roman Sirokov and contributors', licence: 'BSD-3-Clause', url: 'https://pywebview.flowrl.com/' },
       { name: 'rawpy and LibRaw', by: 'Maik Riechert; LibRaw LLC', licence: 'MIT; LGPL-2.1 / CDDL-1.0', url: 'https://github.com/letmaik/rawpy' },
       { name: 'OpenCV', by: 'OpenCV team', licence: 'Apache-2.0', url: 'https://opencv.org/' },

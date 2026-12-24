@@ -24,6 +24,7 @@ pytestmark = [
 REQUIREMENT_CREDITS = {
     "onnxruntime": "ONNX Runtime",
     "onnxruntime-windowsml": "ONNX Runtime",
+    "coremltools": "Core ML Tools",
     "numpy": "NumPy",
     "opencv-python": "OpenCV",
     "rawpy": "rawpy and LibRaw",
