@@ -79,7 +79,7 @@ a = Analysis(
     # Store storefront, which a direct-download build has no notion of.
     # api_bridge.get_support_url() short-circuits on dist_channel before ever
     # reaching it, so the DMG always gets the full /support-me page.
-    excludes=['AuthenticationServices', 'StoreKit', 'torch', 'torchvision', 'onnx', 'onnx2torch', 'sympy', 'networkx', 'pytest'],
+    excludes=['AuthenticationServices', 'StoreKit', 'torch', 'torchvision', 'onnx', 'onnx2torch', 'pytest'],
     noarchive=False,
     optimize=0,
 )
