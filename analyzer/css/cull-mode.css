@@ -112,7 +112,9 @@ body.cull-mode-on { overflow: hidden; }
 .cm-pv > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .cm-pv--full { cursor: zoom-in; }
 .cm-pv--full.is-zoom { cursor: none; }
-.cm-pv--full.is-zoom > img, .cm-pv--full.is-zoom .cm-clipmask { visibility: hidden; }
+.cm-pv--full.is-zoom > img,
+.cm-pv--full.is-zoom .cm-clipmask,
+.cm-pv--full.is-zoom .cm-birds { visibility: hidden; }
 .cm-pv--full.is-zoom::after {
   content: attr(data-raw-label);
   position: absolute; left: 10px; bottom: 8px; z-index: 3;

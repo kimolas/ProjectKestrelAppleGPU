@@ -452,6 +452,11 @@
 .scene-crop-overlay-layer.visible {
   opacity: 1;
 }
+.zoom-active .scene-crop-overlay-layer,
+.zoom-active .scene-crop-hover-layer {
+  visibility: hidden;
+  opacity: 0;
+}
 .scene-crop-overlay-box {
   position: absolute;
   border: 2px solid #94a4ba;
