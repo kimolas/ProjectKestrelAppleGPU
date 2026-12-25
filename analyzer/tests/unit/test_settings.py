@@ -365,6 +365,74 @@ class TestFolderRecentsSetting:
         assert "folder_recents" not in result
 
 
+class TestWorkspacePersistenceSettings:
+    """Tests for workspace_* and browse-view persistence keys in settings_utils."""
+
+    def test_workspace_keys_round_trip_and_dedupe(self):
+        payload = {
+            "workspace_roots": ["/photos/2025", "/photos/2025", "/photos/2026"],
+            "workspace_checked": ["/photos/2025/day1", "/photos/2026/day1", "/photos/2025/day1"],
+            "workspace_expanded": ["/photos/2025", "/photos/2026"],
+            "workspace_collapsed_groups": ["/photos/2025/day1"],
+        }
+        result = _sanitize_settings_payload(payload)
+        assert len(result["workspace_roots"]) == 2
+        assert len(result["workspace_checked"]) == 2
+        assert len(result["workspace_expanded"]) == 2
+        assert len(result["workspace_collapsed_groups"]) == 1
+
+    def test_workspace_keys_empty_list_preserved_for_explicit_clear(self):
+        payload = {
+            "workspace_roots": [],
+            "workspace_checked": [],
+            "workspace_expanded": [],
+            "workspace_collapsed_groups": [],
+        }
+        result = _sanitize_settings_payload(payload)
+        for k in payload:
+            assert result[k] == []
+
+    def test_workspace_keys_missing_omitted_and_non_list_coerced(self):
+        assert "workspace_roots" not in _sanitize_settings_payload({})
+        res = _sanitize_settings_payload({
+            "workspace_roots": "not-a-list",
+            "workspace_checked": 123,
+        })
+        assert res["workspace_roots"] == []
+        assert res["workspace_checked"] == []
+
+    def test_workspace_keys_caps(self):
+        res = _sanitize_settings_payload({
+            "workspace_roots": [f"/r/{i}" for i in range(400)],
+            "workspace_checked": [f"/c/{i}" for i in range(1500)],
+        })
+        assert len(res["workspace_roots"]) == 256
+        assert len(res["workspace_checked"]) == 1024
+
+    def test_browse_view_keys_sanitized_and_clamped(self):
+        res = _sanitize_settings_payload({
+            "sceneReviewFilter": "unreviewed",
+            "uiZoom": 1.256,
+            "sidebarWidth": 380,
+        })
+        assert res["sceneReviewFilter"] == "unreviewed"
+        assert res["uiZoom"] == 1.26
+        assert res["sidebarWidth"] == 380
+
+        bad = _sanitize_settings_payload({
+            "sceneReviewFilter": "bogus",
+            "uiZoom": 5.0,
+            "sidebarWidth": 9999,
+        })
+        assert bad["sceneReviewFilter"] == "all"
+        assert bad["uiZoom"] == 1.4
+        assert bad["sidebarWidth"] == 800
+
+        low = _sanitize_settings_payload({"uiZoom": 0.1, "sidebarWidth": -50})
+        assert low["uiZoom"] == 0.7
+        assert low["sidebarWidth"] == 0
+
+
 class TestPerfSamplesSetting:
     """Tests for ``perf_samples_gpu`` / ``perf_samples_cpu`` — the rolling
     window of per-folder analysis runs used by the Analyze Folders dialog's

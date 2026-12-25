@@ -694,6 +694,12 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
         out['gridDensity'] = _coerce_enum(data.get('gridDensity'), _ALLOWED_GRID_DENSITIES, default='relaxed')
     _set_bool('onlyFavoriteScenes', default=False)
     _set_bool('onlyManualRatedScenes', default=False)
+    if 'sceneReviewFilter' in data:
+        out['sceneReviewFilter'] = _coerce_enum(
+            data.get('sceneReviewFilter'), {'all', 'reviewed', 'unreviewed'}, default='all',
+        )
+    _set_float('uiZoom', default=1.0, min_value=0.7, max_value=1.4, digits=2)
+    _set_int('sidebarWidth', default=0, min_value=0, max_value=800)
     _set_float('scene_preview_split_ratio', default=0.68, min_value=0.25, max_value=0.85, digits=4)
     if 'scene_filmstrip_order' in data:
         out['scene_filmstrip_order'] = _coerce_enum(
@@ -729,6 +735,19 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
         # Persistent most-recently-loaded root folders. Cap matches the visible
         # chip count in the sidebar so backend and frontend stay aligned.
         out['folder_recents'] = _sanitize_path_list(data.get('folder_recents'), max_items=8)
+    # Persistent open browse workspace: restored automatically on relaunch so
+    # quitting and reopening keeps the exact sidebar folders, checked selection,
+    # expanded tree branches, and collapsed folder groups.
+    if 'workspace_roots' in data:
+        out['workspace_roots'] = _sanitize_path_list(data.get('workspace_roots'), max_items=256)
+    if 'workspace_checked' in data:
+        out['workspace_checked'] = _sanitize_path_list(data.get('workspace_checked'), max_items=1024)
+    if 'workspace_expanded' in data:
+        out['workspace_expanded'] = _sanitize_path_list(data.get('workspace_expanded'), max_items=1024)
+    if 'workspace_collapsed_groups' in data:
+        out['workspace_collapsed_groups'] = _sanitize_path_list(
+            data.get('workspace_collapsed_groups'), max_items=512
+        )
     if 'analyze_recents' in data:
         # Analyze Folders dialog's own recents (list of {path, timestamp}).
         # Separate from folder_recents — the dialog's mental model is "recently

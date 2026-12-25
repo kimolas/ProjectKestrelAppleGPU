@@ -35,6 +35,7 @@
       console.log('[tree] checkAllTreeFolders after — checked:', checkedFolderPaths.size);
       renderFolderTree();
       updateSelectToggleVisibility();
+      if (typeof persistWorkspaceState === 'function') persistWorkspaceState({ immediate: true });
       debouncedAutoLoad();
     }
 
@@ -44,6 +45,7 @@
       console.log('[tree] checkNoneTreeFolders after clear — checked:', checkedFolderPaths.size);
       renderFolderTree();
       updateSelectToggleVisibility();
+      if (typeof persistWorkspaceState === 'function') persistWorkspaceState({ immediate: true });
       debouncedAutoLoad();
     }
 
@@ -239,6 +241,7 @@
           checkedFolderPaths.clear();
           checkedFolderPaths.add(loadedPath);
           _checkedFolderPathSnapshot = _snapshotCheckedFolderPathMap();
+          if (typeof persistWorkspaceState === 'function') persistWorkspaceState({ immediate: true });
           renderFolderTree();
         }
       } catch (e) {
@@ -269,6 +272,7 @@
         // (the common case for an analyzed job folder) actually loads.
         if (typeof checkedFolderPaths !== 'undefined' && (r?.rootHasKestrel || r?.added || r?.alreadyLoaded)) {
           checkedFolderPaths.add(norm);
+          if (typeof persistWorkspaceState === 'function') persistWorkspaceState({ immediate: true });
           if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
           if (typeof renderFolderTree === 'function') renderFolderTree();
         }
@@ -303,6 +307,7 @@
         if (typeof _snapshotCheckedFolderPathMap === 'function') {
           _checkedFolderPathSnapshot = _snapshotCheckedFolderPathMap();
         }
+        if (typeof persistWorkspaceState === 'function') persistWorkspaceState({ immediate: true });
         if (typeof renderFolderTree === 'function') renderFolderTree();
         if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
         await loadMultipleFolders([treePath]);
@@ -410,9 +415,7 @@
     }, 250));
     el('#speciesConf').addEventListener('change', () => renderScenes());
     el('#sortBy').addEventListener('change', () => {
-      const s = loadSettings();
-      s.sortBy = el('#sortBy').value;
-      saveSettings(s);
+      mergeSetting('sortBy', el('#sortBy').value);
       renderScenes();
     });
 

@@ -13,6 +13,10 @@
     let _treeFlatOrder = [];               // flat ordered list of visible tree paths for range-select
     let _isFrozenApp = false;              // whether running as frozen (PyInstaller) build
     let _appPlatform = 'windows';          // 'windows' | 'macos' | 'linux'
+    let _restoringWorkspace = false;       // true while startup restore is populating the tree
+    let _workspaceRestored = false;        // true once startup restore has run
+    let _workspacePersistTimer = null;     // debounce timer for workspace settings saves
+    let _workspacePersistDirty = false;    // true when a debounced workspace save is pending
 
     // ── Multi-root accessors ─────────────────────────────────────────────────────
     function _hasAnyRoots() {
@@ -94,9 +98,20 @@
     // and return {added: false, alreadyLoaded: true}. On successful scan,
     // auto-expands + auto-checks analyzed descendants, re-renders, and returns
     // {added: true, rootHasKestrel: bool, node: syntheticNode}.
-    async function addFolderRoot(rootPath) {
+    //
+    // ``opts``:
+    //   - ``persist`` (default true): persist workspace state after adding.
+    //   - ``skipRender`` (default false): defer tree/recents DOM render to caller
+    //     (used during batch startup restoration to avoid N redundant repaints).
+    //   - ``skipAutoCheck`` (default false): do not auto-check analyzed descendants
+    //     (used when startup restoration will apply an explicit checked set).
+    async function addFolderRoot(rootPath, opts = {}) {
       if (!hasPywebviewApi || !window.pywebview?.api?.list_subfolders) return { added: false, error: 'no-bridge' };
       if (!rootPath) return { added: false, error: 'no-path' };
+
+      const persist = opts.persist !== false;
+      const skipRender = !!opts.skipRender;
+      const skipAutoCheck = !!opts.skipAutoCheck;
 
       const norm = _normRoot(rootPath);
       // Dedup #1: exact match against existing roots.
@@ -107,7 +122,7 @@
       // Reject — the user can already see/check it under the existing root.
       for (const existing of folderTreeRootOrder) {
         if (norm.startsWith(existing + '/')) {
-          setStatus(T('Already in tree under {value}', { value: existing.split('/').pop() }));
+          if (!skipRender) setStatus(T('Already in tree under {value}', { value: existing.split('/').pop() }));
           return { added: false, alreadyLoaded: true, reason: 'subdir-of', containingRoot: existing };
         }
       }
@@ -116,7 +131,7 @@
       // them, and everything gets re-loaded from the ancestor's scan anyway.
       const childRootsToReplace = folderTreeRootOrder.filter(existing => existing.startsWith(norm + '/'));
       for (const child of childRootsToReplace) {
-        removeFolderRoot(child);
+        removeFolderRoot(child, { persist: false, skipRender: true });
       }
 
       // Fetch frozen status / platform once (legacy behavior)
@@ -133,7 +148,7 @@
       }
 
       const depth = getSetting('treeScanDepth', 3);
-      setStatus(T('Scanning folder tree…'));
+      if (!skipRender) setStatus(T('Scanning folder tree…'));
       try {
         const result = await window.pywebview.api.list_subfolders(norm, depth);
         if (!result.success) {
@@ -155,19 +170,24 @@
         folderTreeRootOrder.push(norm);
         // Auto-expand this root + walk for analyzed descendants
         treeExpandedPaths.add(norm);
-        _autoExpandAndCheckAnalyzedDescendants(node);
-        renderFolderTree();
-        if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
-        if (typeof updateEmptyHintCopy === 'function') updateEmptyHintCopy();
-        // Re-render recents so the chip for this just-loaded folder disappears
-        // (loaded roots are filtered out of the chip row).
-        if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
+        if (!skipAutoCheck) {
+          _autoExpandAndCheckAnalyzedDescendants(node);
+        }
+        if (!skipRender) {
+          renderFolderTree();
+          if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
+          if (typeof updateEmptyHintCopy === 'function') updateEmptyHintCopy();
+          // Re-render recents so the chip for this just-loaded folder disappears
+          // (loaded roots are filtered out of the chip row).
+          if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
+        }
         // Drop the empty-state class once at least one root exists
         const treeWrap = document.getElementById('folderTreeWrap');
         if (treeWrap) {
           treeWrap.classList.remove('folder-tree-empty');
           treeWrap.querySelectorAll('button[disabled]').forEach(b => b.removeAttribute('disabled'));
         }
+        if (persist) persistWorkspaceState({ immediate: true });
         return { added: true, rootHasKestrel, node };
       } catch (e) {
         console.error('[tree] addFolderRoot error:', e);
@@ -177,25 +197,43 @@
 
     // Remove a single root from the tree (also drops any checked/expanded paths
     // under that root). Returns true if removed, false if it wasn't loaded.
-    function removeFolderRoot(rootPath) {
+    function removeFolderRoot(rootPath, opts = {}) {
+      const persist = opts.persist !== false;
+      const skipRender = !!opts.skipRender;
       const norm = _normRoot(rootPath);
       if (!folderTreeRootNodes.has(norm)) return false;
       folderTreeRootNodes.delete(norm);
       folderTreeRootOrder = folderTreeRootOrder.filter(p => p !== norm);
-      // Drop checks/expansions whose paths fall under this root
+      // Drop checks/expansions/collapsed-groups whose paths fall under this root
       const prefix = norm + '/';
       for (const p of Array.from(checkedFolderPaths)) {
-        if (p === norm || _normRoot(p).startsWith(prefix)) checkedFolderPaths.delete(p);
+        if (_normRoot(p) === norm || _normRoot(p).startsWith(prefix)) checkedFolderPaths.delete(p);
       }
       for (const p of Array.from(treeExpandedPaths)) {
-        if (p === norm || _normRoot(p).startsWith(prefix)) treeExpandedPaths.delete(p);
+        if (_normRoot(p) === norm || _normRoot(p).startsWith(prefix)) treeExpandedPaths.delete(p);
       }
-      if (treeActivePath && (treeActivePath === norm || _normRoot(treeActivePath).startsWith(prefix))) {
+      if (typeof collapsedFolders !== 'undefined' && collapsedFolders) {
+        for (const p of Array.from(collapsedFolders)) {
+          if (_normRoot(p) === norm || _normRoot(p).startsWith(prefix)) collapsedFolders.delete(p);
+        }
+      }
+      if (treeActivePath && (_normRoot(treeActivePath) === norm || _normRoot(treeActivePath).startsWith(prefix))) {
         treeActivePath = null;
       }
-      renderFolderTree();
-      // A removed root re-becomes a candidate for the recents chip row.
-      if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
+      if (!skipRender) {
+        renderFolderTree();
+        if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
+        if (typeof updateEmptyHintCopy === 'function') updateEmptyHintCopy();
+        // A removed root re-becomes a candidate for the recents chip row.
+        if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
+        if (folderTreeRootOrder.length === 0) {
+          const treeWrap = document.getElementById('folderTreeWrap');
+          if (treeWrap) treeWrap.classList.add('folder-tree-empty');
+          const clearBtn = document.getElementById('treeClear');
+          if (clearBtn) clearBtn.setAttribute('disabled', 'disabled');
+        }
+      }
+      if (persist) persistWorkspaceState({ immediate: true });
       return true;
     }
 
@@ -204,13 +242,15 @@
     // _loadFoldersVersion so any in-flight loadMultipleFolders call hits its
     // version check at the next await and aborts — otherwise scenes from a
     // mid-flight read_csv would still appear AFTER the user clicked Clear.
-    function clearAllFolderRoots() {
+    function clearAllFolderRoots(opts = {}) {
+      const persist = opts.persist !== false;
       try { ++_loadFoldersVersion; } catch (e) { /* ignore */ }
       folderTreeRootNodes.clear();
       folderTreeRootOrder = [];
       checkedFolderPaths.clear();
       _checkedFolderPathSnapshot.clear();
       treeExpandedPaths.clear();
+      if (typeof collapsedFolders !== 'undefined' && collapsedFolders) collapsedFolders.clear();
       treeActivePath = null;
       renderFolderTree();
       if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
@@ -219,13 +259,213 @@
       if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
       const treeWrap = document.getElementById('folderTreeWrap');
       if (treeWrap) treeWrap.classList.add('folder-tree-empty');
+      const clearBtn = document.getElementById('treeClear');
+      if (clearBtn) clearBtn.setAttribute('disabled', 'disabled');
+      if (persist) persistWorkspaceState({ immediate: true });
     }
 
     // Alias for addFolderRoot: adds a root rather than replacing the tree. A
     // caller that wants "replace tree" calls clearAllFolderRoots() first.
-    async function scanFolderTree(rootPath) {
-      const res = await addFolderRoot(rootPath);
+    async function scanFolderTree(rootPath, opts = {}) {
+      const res = await addFolderRoot(rootPath, opts);
       return !!res.added;
+    }
+
+    // ── Workspace persistence (survives quit & relaunch) ─────────────────────────
+    function _collectWorkspaceSnapshot() {
+      const roots = Array.isArray(folderTreeRootOrder) ? folderTreeRootOrder.slice() : [];
+      const checked = Array.from(checkedFolderPaths || []);
+      const expanded = Array.from(treeExpandedPaths || []);
+      const collapsed = (typeof collapsedFolders !== 'undefined' && collapsedFolders)
+        ? Array.from(collapsedFolders)
+        : [];
+      return {
+        workspace_roots: roots,
+        workspace_checked: checked,
+        workspace_expanded: expanded,
+        workspace_collapsed_groups: collapsed,
+      };
+    }
+
+    function _sendWorkspaceSnapshotToBackend(snap) {
+      _workspacePersistDirty = false;
+      if (hasPywebviewApi && window.pywebview?.api?.save_settings_data) {
+        try {
+          const p = window.pywebview.api.save_settings_data(snap);
+          if (p && typeof p.catch === 'function') p.catch(() => { });
+        } catch (_) { }
+      }
+    }
+
+    /** Save current open folders, checked selection, tree expansion, and collapsed
+     *  folder groups to localStorage (immediately) and settings.json (immediately
+     *  or debounced 150 ms). No-op while startup restoration is running. */
+    function persistWorkspaceState(opts = {}) {
+      if (_restoringWorkspace) return;
+      const snap = _collectWorkspaceSnapshot();
+      try {
+        if (typeof loadSettings === 'function' && typeof saveSettings === 'function') {
+          const s = loadSettings();
+          Object.assign(s, snap);
+          saveSettings(s);
+        }
+      } catch (_) { /* best-effort localStorage update */ }
+      if (opts.immediate) {
+        if (_workspacePersistTimer) {
+          clearTimeout(_workspacePersistTimer);
+          _workspacePersistTimer = null;
+        }
+        _sendWorkspaceSnapshotToBackend(snap);
+        return;
+      }
+      _workspacePersistDirty = true;
+      if (_workspacePersistTimer) clearTimeout(_workspacePersistTimer);
+      _workspacePersistTimer = setTimeout(() => {
+        _workspacePersistTimer = null;
+        _sendWorkspaceSnapshotToBackend(_collectWorkspaceSnapshot());
+      }, 150);
+    }
+
+    /** Flush any pending debounced workspace save immediately (used on blur/unload). */
+    function flushWorkspaceState() {
+      if (_restoringWorkspace) return;
+      if (_workspacePersistTimer) {
+        clearTimeout(_workspacePersistTimer);
+        _workspacePersistTimer = null;
+      }
+      if (_workspacePersistDirty) {
+        _sendWorkspaceSnapshotToBackend(_collectWorkspaceSnapshot());
+      }
+    }
+
+    /** Collect every node in a tree subtree into a map of normalizedPath -> node. */
+    function _collectSubtreeNodesByNorm(node, out = new Map()) {
+      if (!node) return out;
+      out.set(_normRoot(node.path), node);
+      if (Array.isArray(node.children)) {
+        for (const c of node.children) _collectSubtreeNodesByNorm(c, out);
+      }
+      return out;
+    }
+
+    /** Restore the sidebar folder roots, checked folders, expanded branches, and
+     *  collapsed folder groups saved in settings.json on app launch.
+     *
+     *  Skips missing/unmounted folders gracefully WITHOUT overwriting the saved
+     *  workspace so a temporarily unplugged external drive isn't forgotten. */
+    async function restoreSavedWorkspace() {
+      if (_workspaceRestored || _restoringWorkspace) return false;
+      if (_hasAnyRoots()) {
+        _workspaceRestored = true;
+        return false;
+      }
+      if (!hasPywebviewApi || !window.pywebview?.api?.list_subfolders) return false;
+
+      const s = (typeof loadSettings === 'function') ? loadSettings() : {};
+      const savedRoots = Array.isArray(s.workspace_roots) ? s.workspace_roots.filter(Boolean) : [];
+      if (savedRoots.length === 0) {
+        return false;
+      }
+
+      const hasExplicitChecked = Array.isArray(s.workspace_checked);
+      const savedCheckedNorm = new Set((s.workspace_checked || []).map(_normRoot).filter(Boolean));
+      const hasExplicitExpanded = Array.isArray(s.workspace_expanded);
+      const savedExpandedNorm = new Set((s.workspace_expanded || []).map(_normRoot).filter(Boolean));
+      const savedCollapsed = Array.isArray(s.workspace_collapsed_groups)
+        ? s.workspace_collapsed_groups.filter(Boolean)
+        : [];
+
+      _restoringWorkspace = true;
+      let restoredCount = 0;
+      let missingCount = 0;
+      try {
+        if (typeof setStatus === 'function') {
+          setStatus(T('Restoring previous workspace…'));
+        }
+        for (const p of savedRoots) {
+          const r = await addFolderRoot(p, {
+            persist: false,
+            skipRender: true,
+            skipAutoCheck: hasExplicitChecked,
+          });
+          if (r && (r.added || r.alreadyLoaded)) {
+            restoredCount++;
+          } else {
+            missingCount++;
+          }
+        }
+
+        if (restoredCount === 0) {
+          if (missingCount > 0 && typeof setStatus === 'function') {
+            setStatus(T.n(
+              missingCount,
+              '{n} previously open folder could not be found.',
+              '{n} previously open folders could not be found.'
+            ));
+          }
+          return false;
+        }
+
+        const allNodes = new Map();
+        for (const root of _getAllRoots()) {
+          _collectSubtreeNodesByNorm(root, allNodes);
+        }
+
+        if (hasExplicitChecked) {
+          checkedFolderPaths.clear();
+          for (const np of savedCheckedNorm) {
+            const node = allNodes.get(np);
+            if (node && node.has_kestrel) {
+              checkedFolderPaths.add(node.path);
+            }
+          }
+        }
+
+        if (hasExplicitExpanded) {
+          treeExpandedPaths.clear();
+          for (const np of savedExpandedNorm) {
+            const node = allNodes.get(np);
+            if (node) {
+              treeExpandedPaths.add(node.path);
+            }
+          }
+        }
+
+        if (typeof collapsedFolders !== 'undefined' && collapsedFolders) {
+          collapsedFolders.clear();
+          for (const fk of savedCollapsed) collapsedFolders.add(fk);
+        }
+
+        renderFolderTree();
+        if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
+        if (typeof updateEmptyHintCopy === 'function') updateEmptyHintCopy();
+        if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
+        if (typeof _snapshotCheckedFolderPathMap === 'function') {
+          _checkedFolderPathSnapshot = _snapshotCheckedFolderPathMap();
+        }
+        if (typeof _updateAutoRefreshTimers === 'function') _updateAutoRefreshTimers();
+
+        if (checkedFolderPaths.size > 0 && typeof loadMultipleFolders === 'function') {
+          await loadMultipleFolders(Array.from(checkedFolderPaths));
+        } else if (typeof setStatus === 'function') {
+          setStatus(T.n(restoredCount, 'Restored {n} folder', 'Restored {n} folders'));
+        }
+
+        if (missingCount > 0 && typeof showToast === 'function') {
+          showToast(T.n(
+            missingCount,
+            '{n} previously open folder could not be found.',
+            '{n} previously open folders could not be found.'
+          ), 5000);
+        }
+        return true;
+      } catch (e) {
+        console.warn('[workspace] restoreSavedWorkspace error:', e);
+        return false;
+      } finally {
+        _restoringWorkspace = false;
+        _workspaceRestored = true;
+      }
     }
 
     /** Compare two semver strings. Returns -1 if a < b, 0 if equal, 1 if a > b. */
@@ -407,6 +647,7 @@
               e.stopPropagation();
               if (cb.checked) checkedFolderPaths.add(row.dataset.path);
               else checkedFolderPaths.delete(row.dataset.path);
+              persistWorkspaceState();
               debouncedAutoLoad();
             });
             // Insert before the icon element if present
@@ -537,6 +778,7 @@ ${node.path}` : node.path;
           else checkedFolderPaths.delete(node.path);
           _updateAutoRefreshTimers();
           if (typeof updateSelectToggleVisibility === 'function') updateSelectToggleVisibility();
+          persistWorkspaceState();
           debouncedAutoLoad();
         });
         cbCol.appendChild(loadCheckbox);
@@ -582,6 +824,7 @@ ${node.path}` : node.path;
             arrow.classList.add('open');
             childWrap.classList.remove('hidden');
           }
+          persistWorkspaceState();
         });
       }
 
@@ -605,12 +848,48 @@ ${node.path}` : node.path;
           arrow.classList.add('open');
           if (childWrap) childWrap.classList.remove('hidden');
         }
+        persistWorkspaceState();
         // Update the active highlight without a full re-render.
         document.querySelectorAll('#folderTree .tree-node-row.active').forEach(r => r.classList.remove('active'));
         row.classList.add('active');
       };
       label.addEventListener('click', toggleExpand);
       icon.addEventListener('click', toggleExpand);
+
+      // Right-click menu on sidebar tree rows: lets the user remove a single
+      // persisted root folder (without clearing the entire sidebar) or reveal it.
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const menuItems = [];
+        if (hasPywebviewApi && window.pywebview?.api?.open_file_explorer) {
+          menuItems.push({
+            label: T('Open in File Explorer'),
+            action: () => { try { window.pywebview.api.open_file_explorer(node.path); } catch (_) { } },
+          });
+        }
+        if (isRoot) {
+          menuItems.push({
+            label: T('Remove folder from sidebar'),
+            danger: true,
+            action: () => {
+              removeFolderRoot(node.path);
+              if (!_hasAnyRoots()) {
+                try {
+                  rows = [];
+                  header = [];
+                  if (typeof renderScenes === 'function') renderScenes();
+                  if (typeof hideRawWarnBanner === 'function') hideRawWarnBanner();
+                } catch (_) { }
+                if (typeof setStatus === 'function') setStatus(T('Idle'));
+              } else if (typeof debouncedAutoLoad === 'function') {
+                debouncedAutoLoad();
+              }
+            },
+          });
+        }
+        if (menuItems.length > 0) showContextMenu(e.clientX, e.clientY, menuItems);
+      });
 
       return wrap;
     }
@@ -743,6 +1022,7 @@ ${node.path}` : node.path;
         if (!r || (!r.added && !r.alreadyLoaded)) return;
         const loadPath = (r.node && r.node.path) ? r.node.path : _normRootPath(folderPath);
         checkedFolderPaths.add(loadPath);
+        persistWorkspaceState({ immediate: true });
         renderFolderTree();
         if (typeof updateInProgressFoldersInTree === 'function') updateInProgressFoldersInTree();
         if (typeof debouncedAutoLoad === 'function') await debouncedAutoLoad();

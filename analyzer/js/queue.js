@@ -1488,6 +1488,7 @@
                 if (cb.checked) checkedFolderPaths.add(row.dataset.path);
                 else checkedFolderPaths.delete(row.dataset.path);
                 _updateAutoRefreshTimers();
+                if (typeof persistWorkspaceState === 'function') persistWorkspaceState();
                 debouncedAutoLoad();
               });
               const icon = row.querySelector('.tree-icon');

@@ -20,7 +20,8 @@
       if (!t) return;
       try { t.checked = getSetting('groupByFolder', true); } catch { }
       t.addEventListener('change', () => {
-        const s = loadSettings(); s.groupByFolder = !!t.checked; saveSettings(s); renderScenes();
+        mergeSetting('groupByFolder', !!t.checked);
+        renderScenes();
       });
     })();
 
@@ -30,7 +31,8 @@
       if (!t) return;
       try { t.checked = getSetting('groupByTime', true); } catch { }
       t.addEventListener('change', () => {
-        const s = loadSettings(); s.groupByTime = !!t.checked; saveSettings(s); renderScenes();
+        mergeSetting('groupByTime', !!t.checked);
+        renderScenes();
       });
     })();
 
@@ -43,7 +45,9 @@
       t.checked = !!getSetting('onlyFavoriteScenes', false);
       sync();
       t.addEventListener('change', () => {
-        const s = loadSettings(); s.onlyFavoriteScenes = !!t.checked; saveSettings(s); sync(); renderScenes();
+        mergeSetting('onlyFavoriteScenes', !!t.checked);
+        sync();
+        renderScenes();
       });
     })();
 
@@ -53,7 +57,8 @@
       if (!t) return;
       try { t.checked = getSetting('showBirdThumbs', false); } catch { }
       t.addEventListener('change', () => {
-        const s = loadSettings(); s.showBirdThumbs = !!t.checked; saveSettings(s); renderScenes();
+        mergeSetting('showBirdThumbs', !!t.checked);
+        renderScenes();
       });
     })();
 
@@ -104,8 +109,16 @@
 
     const zoomInBtn = el('#zoomIn');
     const zoomOutBtn = el('#zoomOut');
-    if (zoomInBtn) zoomInBtn.addEventListener('click', () => { uiZoom = Math.min(1.4, uiZoom + 0.1); applyZoom(); });
-    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => { uiZoom = Math.max(0.7, uiZoom - 0.1); applyZoom(); });
+    if (zoomInBtn) zoomInBtn.addEventListener('click', () => {
+      uiZoom = Math.round(Math.min(1.4, uiZoom + 0.1) * 100) / 100;
+      applyZoom();
+      mergeSetting('uiZoom', uiZoom);
+    });
+    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => {
+      uiZoom = Math.round(Math.max(0.7, uiZoom - 0.1) * 100) / 100;
+      applyZoom();
+      mergeSetting('uiZoom', uiZoom);
+    });
 
     // Initialize the scene-level review-state filter (all / reviewed / unreviewed).
     (function initSceneReviewStateFilter() {
@@ -149,6 +162,14 @@
         // settings still behaves sensibly.
         s.onlyManualRatedScenes = (mode === 'reviewed');
         saveSettings(s);
+        if (hasPywebviewApi && window.pywebview?.api?.save_settings_data) {
+          try {
+            window.pywebview.api.save_settings_data({
+              sceneReviewFilter: mode,
+              onlyManualRatedScenes: mode === 'reviewed',
+            });
+          } catch (_) { }
+        }
         renderScenes();
       });
     })();
@@ -159,7 +180,8 @@
       if (!t) return;
       try { t.checked = getSetting('includeSecondarySpecies', false); } catch { }
       t.addEventListener('change', () => {
-        const s = loadSettings(); s.includeSecondarySpecies = !!t.checked; saveSettings(s); renderScenes();
+        mergeSetting('includeSecondarySpecies', !!t.checked);
+        renderScenes();
       });
     })();
 
@@ -303,6 +325,9 @@
       try {
         await waitForPywebview();
         await hydrateSettingsFromServer();
+        if (typeof restoreSavedWorkspace === 'function') {
+          await restoreSavedWorkspace();
+        }
         if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
         const hasRecents = (() => {
           try {
@@ -310,9 +335,13 @@
             return Array.isArray(s.folder_recents) && s.folder_recents.length > 0;
           } catch { return false; }
         })();
-        if (!hasRecents) {
+        const hasWorkspace = (typeof _hasAnyRoots === 'function') ? _hasAnyRoots() : false;
+        if (!hasRecents && !hasWorkspace) {
           await new Promise(r => setTimeout(r, 1500));
           await hydrateSettingsFromServer();
+          if (typeof restoreSavedWorkspace === 'function' && !_hasAnyRoots()) {
+            await restoreSavedWorkspace();
+          }
           if (typeof renderFolderRecentsChips === 'function') renderFolderRecentsChips();
         }
       } catch (e) { console.warn('[recents] init chain failed:', e); }
@@ -491,12 +520,22 @@
     // (Math.min(1.4, …) / Math.max(0.7, …) in the existing wiring above).
     const _zoomSlider = document.getElementById('zoomSlider');
     if (_zoomSlider) {
-      // Reflect the current uiZoom into the slider on init.
-      try { _zoomSlider.value = String(Math.round(uiZoom * 100)); } catch (e) { /* ignore */ }
+      // Restore cached zoom level on init.
+      try {
+        const savedZoom = parseFloat(getSetting('uiZoom', 1.0));
+        if (Number.isFinite(savedZoom) && savedZoom >= 0.7 && savedZoom <= 1.4) {
+          uiZoom = Math.round(savedZoom * 100) / 100;
+          applyZoom();
+        }
+        _zoomSlider.value = String(Math.round(uiZoom * 100));
+      } catch (e) { /* ignore */ }
       _zoomSlider.addEventListener('input', (e) => {
         const pct = parseInt(e.target.value, 10) || 100;
-        uiZoom = Math.max(0.7, Math.min(1.4, pct / 100));
+        uiZoom = Math.round(Math.max(0.7, Math.min(1.4, pct / 100)) * 100) / 100;
         applyZoom();
+      });
+      _zoomSlider.addEventListener('change', () => {
+        mergeSetting('uiZoom', uiZoom);
       });
       // Sync slider when the existing +/- buttons fire (they update uiZoom
       // directly, so we listen on them post-click).

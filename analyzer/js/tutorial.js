@@ -769,7 +769,7 @@
         if (res && res.success && res.paths && res.paths.length > 0) {
           _tutSampleLoaded = true;
           var sampleParent = res.paths[0].replace(/[/\\][^/\\]+$/, '');
-          try { await scanFolderTree(sampleParent); } catch (e) { console.warn('[tutorial] scanFolderTree:', e); }
+          try { await scanFolderTree(sampleParent, { persist: false }); } catch (e) { console.warn('[tutorial] scanFolderTree:', e); }
           try { await loadMultipleFolders(res.paths); }
           catch (e) { console.warn('[tutorial] loadMultipleFolders:', e); }
           await new Promise(function(r) { setTimeout(r, 500); });

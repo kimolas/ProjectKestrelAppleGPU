@@ -675,6 +675,7 @@
       if (collapsedFolders.has(fk)) collapsedFolders.delete(fk); else collapsedFolders.add(fk);
       hdr.classList.toggle('collapsed');
       bodyEl.classList.toggle('hidden');
+      if (typeof persistWorkspaceState === 'function') persistWorkspaceState();
     });
     groupEl.appendChild(hdr);
     groupEl.appendChild(bodyEl);

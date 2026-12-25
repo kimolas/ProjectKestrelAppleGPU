@@ -282,6 +282,62 @@
       }, 2000);
     }
 
+    function _syncBrowseViewControlsFromSettings(incoming) {
+      if (!incoming || typeof incoming !== 'object') return;
+      try {
+        const sortSel = document.getElementById('sortBy');
+        if (sortSel && typeof incoming.sortBy === 'string' && incoming.sortBy) {
+          sortSel.value = incoming.sortBy;
+        }
+        const gbf = document.getElementById('groupByFolder');
+        if (gbf && 'groupByFolder' in incoming) gbf.checked = !!incoming.groupByFolder;
+        const gbt = document.getElementById('groupByTime');
+        if (gbt && 'groupByTime' in incoming) gbt.checked = !!incoming.groupByTime;
+        const fav = document.getElementById('onlyFavoriteScenes');
+        if (fav && 'onlyFavoriteScenes' in incoming) {
+          fav.checked = !!incoming.onlyFavoriteScenes;
+          document.getElementById('tfbFavOnlyMark')?.classList.toggle('hidden', !fav.checked);
+        }
+        const sbt = document.getElementById('showBirdThumbs');
+        if (sbt && 'showBirdThumbs' in incoming) sbt.checked = !!incoming.showBirdThumbs;
+        const incSec = document.getElementById('includeSecondarySpecies');
+        if (incSec && 'includeSecondarySpecies' in incoming) incSec.checked = !!incoming.includeSecondarySpecies;
+        const revSel = document.getElementById('filterSceneReviewState');
+        if (revSel) {
+          const valid = ['all', 'reviewed', 'unreviewed'];
+          let mode = incoming.sceneReviewFilter;
+          if (!valid.includes(mode)) {
+            mode = incoming.onlyManualRatedScenes ? 'reviewed' : 'all';
+          }
+          revSel.value = mode;
+          const seg = document.getElementById('reviewStateSeg');
+          if (seg) {
+            seg.querySelectorAll('button[data-value]').forEach(b => {
+              const on = b.dataset.value === mode;
+              b.classList.toggle('on', on);
+              b.setAttribute('aria-pressed', on ? 'true' : 'false');
+            });
+          }
+        }
+        const z = parseFloat(incoming.uiZoom);
+        if (Number.isFinite(z) && z >= 0.7 && z <= 1.4 && typeof applyZoom === 'function') {
+          uiZoom = Math.round(z * 100) / 100;
+          applyZoom();
+          const slider = document.getElementById('zoomSlider');
+          if (slider) slider.value = String(Math.round(uiZoom * 100));
+        }
+        const sw = parseInt(incoming.sidebarWidth, 10);
+        if (Number.isFinite(sw) && sw >= 260 && sw <= 600) {
+          const sidebar = document.querySelector('header');
+          if (sidebar) {
+            sidebar.style.width = sw + 'px';
+            sidebar.style.flex = '0 0 ' + sw + 'px';
+          }
+        }
+        window.KestrelGridDensity?.apply();
+      } catch (_) { }
+    }
+
     async function hydrateSettingsFromServer() {
       try {
         if (!window.pywebview?.api?.get_settings) return;
@@ -291,6 +347,7 @@
         saveSettings(incoming);
         window.KestrelKeys?.reload();
         _applyScenePreviewSplit(_clampScenePreviewSplitRatio(incoming[SCENE_PREVIEW_SPLIT_KEY]));
+        _syncBrowseViewControlsFromSettings(incoming);
         _autoSaveEnabled = incoming.auto_save_enabled !== false;
         if (!_autoSaveEnabled) {
           clearTimeout(_autoSaveTimer);
@@ -673,12 +730,25 @@
         sidebar.style.flex = '0 0 ' + newW + 'px';
       });
 
+      // Restore saved sidebar width if previously resized.
+      try {
+        const savedW = parseInt(getSetting('sidebarWidth', 0), 10);
+        if (Number.isFinite(savedW) && savedW >= 260 && savedW <= 600) {
+          sidebar.style.width = savedW + 'px';
+          sidebar.style.flex = '0 0 ' + savedW + 'px';
+        }
+      } catch (_) { }
+
       document.addEventListener('mouseup', () => {
         if (!dragging) return;
         dragging = false;
         resizer.classList.remove('dragging');
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
+        try {
+          const w = Math.round(sidebar.getBoundingClientRect().width);
+          if (w >= 260 && w <= 600) mergeSetting('sidebarWidth', w);
+        } catch (_) { }
       });
     })();
 
@@ -689,7 +759,7 @@
       s[k] = v;
       saveSettings(s);
       if (hasPywebviewApi && window.pywebview?.api?.save_settings_data) {
-        try { window.pywebview.api.save_settings_data(s); } catch (_) { }
+        try { window.pywebview.api.save_settings_data({ [k]: v }); } catch (_) { }
       }
     }
 

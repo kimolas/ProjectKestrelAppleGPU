@@ -2710,6 +2710,7 @@
 
     // Warn user on unsaved changes when attempting to close/refresh
     window.addEventListener('beforeunload', (e) => {
+      _flushPendingSessionWork();
       const analysisRunning = window.__queueRunning;
       if (dirty || analysisRunning) {
         const msg = analysisRunning
@@ -2720,6 +2721,31 @@
         return msg;
       }
     });
+
+    // Flush any pending auto-saved edits and debounced workspace changes when
+    // the window loses focus or hides so quitting right after a rating/cull or
+    // folder click doesn't lose the last 2 seconds of work.
+    let _flushSaveInFlight = false;
+    function _flushPendingSessionWork() {
+      try { if (typeof flushWorkspaceState === 'function') flushWorkspaceState(); } catch (_) { }
+      try {
+        if (_autoSaveEnabled && dirty && !_flushSaveInFlight) {
+          _flushSaveInFlight = true;
+          saveCsv()
+            .catch(e => console.warn('[autosave] flush on blur/hide failed:', e))
+            .finally(() => { _flushSaveInFlight = false; });
+        }
+      } catch (_) { _flushSaveInFlight = false; }
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', _flushPendingSessionWork);
+      window.addEventListener('pagehide', _flushPendingSessionWork);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') _flushPendingSessionWork();
+      });
+    }
 
     // Cleanup local caches when the page unloads.
     window.addEventListener('unload', () => {

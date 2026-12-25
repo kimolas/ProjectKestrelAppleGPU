@@ -456,7 +456,9 @@
     async function goToSceneInTimeline(sceneId) {
       const sid = String(sceneId);
       const rp = scenes.find(s => String(s.id) === sid)?.representative?.__rootPath || '';
-      if (rp) collapsedFolders.delete(rp);
+      if (rp && collapsedFolders.delete(rp) && typeof persistWorkspaceState === 'function') {
+        persistWorkspaceState();
+      }
       const input = el('#search');
       if (input) input.value = '';
       if (typeof smartSearchOnInput === 'function') await smartSearchOnInput(); else await renderScenes();
