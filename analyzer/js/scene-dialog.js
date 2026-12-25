@@ -47,6 +47,17 @@
       return n;
     }
 
+    /** Reject every photo in `sceneRows` except `keepRow`. Returns how many changed. */
+    function rejectOtherRows(sceneRows, keepRow) {
+      if (!keepRow) return 0;
+      let n = 0;
+      for (const r of sceneRows || []) {
+        if (r === keepRow) continue;
+        if (getCullStatus(r) !== 'reject') { setCullStatus(r, 'reject'); n += 1; }
+      }
+      return n;
+    }
+
     async function _blobUrlToBlob(url) {
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`Failed to fetch image blob (${resp.status})`);
@@ -2059,6 +2070,24 @@
         // Z/X/C and the 7/8/9 alternates sit above the numpad's 1-5 ratings,
         // so the whole review flow fits under one hand.
         accept: () => cull('accept'), clear: () => cull(''), reject: () => cull('reject'),
+        rejectOthers: () => {
+          if (!row) return;
+          if (images.length <= 1) {
+            if (typeof showToast === 'function') showToast(T('No other photos in this scene'), 2200);
+            return;
+          }
+          const n = rejectOtherRows(images, row);
+          _refreshCurrentFilmstripCard();
+          if (_filmstripPreviewRow !== row) {
+            _filmstripKeyboardPreview = true;
+            selectFilmstripImage(currentImageIndex, _currentScene, true);
+          }
+          if (typeof showToast === 'function') {
+            showToast(n
+              ? T.n(n, 'Rejected {n} other photo', 'Rejected {n} other photos')
+              : T('All other photos are already rejected'), 2200);
+          }
+        },
         rate1: () => rate(1), rate2: () => rate(2), rate3: () => rate(3), rate4: () => rate(4), rate5: () => rate(5),
         openEditor: () => { if (row) openInEditor(row); },
         favorite: () => KestrelFavorites.toggleSceneViewerCurrent(hit.shift), bestFavorite: () => KestrelFavorites.toggleSceneViewerCurrent(true),

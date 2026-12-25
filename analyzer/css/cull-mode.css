@@ -107,7 +107,7 @@ body.cull-mode-on { overflow: hidden; }
 .cm-h { font-size: var(--fs-xl); font-weight: 600; }
 .cm-s { color: var(--muted); font-size: var(--fs-md); }
 .cm-head [data-act="favcopy"] { margin-left: auto; }
-.cm-stage { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; }
+.cm-stage { flex: 1 0 180px; min-height: 0; display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; }
 .cm-pv { position: relative; overflow: hidden; min-height: 0; border: 1px solid var(--card-border); border-radius: var(--radius-md); background: var(--bg); }
 .cm-pv > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .cm-pv--full { cursor: zoom-in; }
@@ -145,12 +145,14 @@ body.cull-mode-on { overflow: hidden; }
 .cm-dec { margin-left: auto; }
 .cm-dec > button { padding: 5px 12px; font-size: var(--fs-md); }
 
-.cm-stripbar { flex: none; display: flex; align-items: center; gap: var(--space-3); padding: 6px 0; border-top: 1px solid var(--divider); font-size: var(--fs-md); color: var(--text-2); }
-.cm-stripctl { margin-left: auto; display: flex; gap: var(--space-2); }
-.cm-allbtns { display: flex; gap: var(--space-1); }
+.cm-stripbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; row-gap: var(--space-1); column-gap: var(--space-2); padding: 6px 0; border-top: 1px solid var(--divider); font-size: var(--fs-md); color: var(--text-2); }
+.cm-stripctl { margin-left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.cm-rows { height: 28px; padding: 0 8px; border-radius: var(--radius-sm); background: var(--input-bg); border: 1px solid var(--border); color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; cursor: pointer; }
+.cm-rows:hover { border-color: var(--focus); color: var(--text); }
+.cm-allbtns { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .cm-allbtns button { height: 28px; padding: 0 10px; font-size: var(--fs-sm); }
 
-.cm-strip { flex: none; position: relative; display: grid; gap: 12px; align-content: start; padding: 11px 11px 14px; overflow-y: auto; }
+.cm-strip { flex: 0 1 auto; position: relative; display: grid; gap: 12px; align-content: start; padding: 11px 11px 14px; overflow-y: auto; }
 .cm-card { position: relative; border-radius: var(--radius-sm); background: var(--card); cursor: pointer; }
 .cm-card > img { display: block; width: 100%; object-fit: cover; border-radius: var(--radius-sm) var(--radius-sm) 0 0; background: var(--bg); }
 .cm-card::after { content: ""; position: absolute; inset: -2px; border: 2px dashed transparent; border-radius: var(--radius-md); pointer-events: none; transition: border-color .2s ease; }

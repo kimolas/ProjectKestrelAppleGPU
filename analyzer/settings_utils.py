@@ -72,12 +72,14 @@ _ALLOWED_QUALITY_INFLUENCE = {'none', 'slight', 'moderate', 'strong'}
 DEFAULT_QUALITY_INFLUENCE = 'slight'
 _ALLOWED_TOWER_DEVICES = {'auto', 'cpu', 'gpu'}
 _ALLOWED_SCENE_FILMSTRIP_ORDERS = {'quality', 'time'}
+# Cull mode image strip max rows before scrolling (0 = all rows, default = 2).
+_ALLOWED_CULL_MODE_STRIP_ROWS = {0, 1, 2, 3, 4, 5}
 # Main scene grid spacing (View menu → Layout); js/grid-density.js applies it.
 _ALLOWED_GRID_DENSITIES = {'relaxed', 'compact'}
 # Action ids the user can bind keys to; must match ACTIONS in js/keybindings.js.
 _ALLOWED_KEYBINDING_ACTIONS = {
     'prevPhoto', 'nextPhoto', 'firstPhoto', 'lastPhoto', 'nextScene', 'prevScene', 'prevBird', 'nextBird',
-    'close', 'accept', 'reject', 'favorite', 'bestFavorite', 'focusBird', 'flip', 'confirmNext', 'acceptAll', 'rejectAll',
+    'close', 'accept', 'reject', 'rejectOthers', 'favorite', 'bestFavorite', 'focusBird', 'flip', 'confirmNext', 'acceptAll', 'rejectAll',
     'rejectUndecided', 'cullMainBird', 'clear', 'rate1', 'rate2', 'rate3', 'rate4', 'rate5', 'openEditor', 'mainBird',
     'birdNumbers', 'confirmSpecies', 'speciesTag', 'familyTag', 'clearTags', 'resetTags',
 }
@@ -705,6 +707,20 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
         out['scene_filmstrip_order'] = _coerce_enum(
             data.get('scene_filmstrip_order'), _ALLOWED_SCENE_FILMSTRIP_ORDERS, default='quality',
         )
+    if 'cull_mode_strip_rows' in data:
+        raw_rows = data.get('cull_mode_strip_rows')
+        if isinstance(raw_rows, str) and raw_rows.strip().lower() == 'all':
+            out['cull_mode_strip_rows'] = 0
+        elif isinstance(raw_rows, bool):
+            out['cull_mode_strip_rows'] = 2
+        else:
+            try:
+                n_rows = int(raw_rows)
+                if isinstance(raw_rows, float) and not raw_rows.is_integer():
+                    n_rows = 2
+            except (TypeError, ValueError):
+                n_rows = 2
+            out['cull_mode_strip_rows'] = n_rows if n_rows in _ALLOWED_CULL_MODE_STRIP_ROWS else 2
     if 'keybindings' in data:
         out['keybindings'] = _sanitize_keybindings(data.get('keybindings'))
     if 'analyze_settings_view' in data:

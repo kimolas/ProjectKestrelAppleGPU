@@ -140,11 +140,14 @@
 
   /**
    * Thumbnail width for a strip of ``n`` photos in ``width`` pixels: as big
-   * as fits the whole scene in up to three rows, but never below ``minW``
+   * as fits the whole scene in up to ``maxRows`` rows (default 3; 0 = no row
+   * cap, using 3 as the target layout density), but never below ``minW``
    * (then the strip scrolls).
    */
-  function stripLayout(n, width, minW, maxW, gap) {
-    const rows = n <= 7 ? 1 : n <= 16 ? 2 : 3;
+  function stripLayout(n, width, minW, maxW, gap, maxRows = 3) {
+    const cap = maxRows > 0 ? maxRows : 3;
+    const natural = n <= 7 ? 1 : n <= 16 ? 2 : n <= 28 ? 3 : n <= 44 ? 4 : 5;
+    const rows = Math.min(cap, natural);
     const per = Math.max(1, Math.ceil(n / rows));
     let w = Math.min(maxW, Math.floor((width - (per - 1) * gap) / per));
     const scroll = w < minW;

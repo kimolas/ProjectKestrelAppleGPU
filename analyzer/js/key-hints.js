@@ -61,6 +61,7 @@
       ['reject', $(root, '.cm-dec [data-v="reject"]')],
       ['acceptAll', $(root, '[data-act="all"][data-v="accept"]'), { prefix: 'Shift', key: 'accept' }],
       ['rejectAll', $(root, '[data-act="all"][data-v="reject"]'), { prefix: 'Shift', key: 'reject' }],
+      ['rejectOthers', $(root, '[data-act="all"][data-v="others"]')],
       ['rejectUndecided', $(root, '[data-act="all"][data-v="undecided"]')],
       ['favorite', $(root, '.scene-info-fav-btn')],
       ['speciesTag', $(sp, '.sp-chip.is-sel') || $(sp, '.sp-chip') || $(sp, '.sp-add')],

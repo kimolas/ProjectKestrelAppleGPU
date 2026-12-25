@@ -34,6 +34,7 @@
 
     { id: 'accept', kind: 'action', group: 'both', ctx: BOTH, keys: ['z', '7'], label: T('Accept'), note: T('Shift accepts the whole scene in Cull mode') },
     { id: 'reject', kind: 'action', group: 'both', ctx: BOTH, keys: ['c', '9'], label: T('Reject'), note: T('Shift rejects the whole scene in Cull mode') },
+    { id: 'rejectOthers', kind: 'action', group: 'both', ctx: BOTH, keys: ['k'], label: T('Reject all except current'), note: T('Rejects every other photo in this scene') },
     { id: 'favorite', kind: 'action', group: 'both', ctx: BOTH, keys: ['f'], label: T('Favorite') },
     { id: 'bestFavorite', kind: 'action', group: 'both', ctx: BOTH, keys: [], fixedLabel: T('Shift+Favorite'), label: T('Best'), note: T('Marks a favorite as one of your final picks') },
     { id: 'focusBird', kind: 'action', group: 'both', ctx: BOTH, keys: ['s'], label: T('Focus the scene on this bird') },
@@ -318,6 +319,7 @@
     ] },
     { title: T('Decide'), items: [
       ['accept', T('Accept')], ['clear', T('Undecided')], ['reject', T('Reject')],
+      ['rejectOthers', T('Reject all except current')],
       ['rate1|rate5', T('Star rating'), '', '', '–'],
       ['confirmSpecies', T('Confirm species'), T('or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>R</kbd>')],
       ['favorite', T('Favorite')], ['+favorite', T('Best'), '', 'bestFavorite'], ['openEditor', T('Open in editor')],

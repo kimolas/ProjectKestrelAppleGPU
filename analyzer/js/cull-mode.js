@@ -44,10 +44,19 @@
     reject: T('Reject'),
     acceptAll: T('Accept all'),
     rejectAll: T('Reject all'),
+    rejectOthers: T('Reject others'),
+    rejectOthersTitle: T('Reject every photo in this scene except the current photo.'),
+    rejectedOthers: (n) => T.n(n, 'Rejected {n} other photo', 'Rejected {n} other photos'),
+    noOtherPhotos: T('No other photos in this scene'),
+    othersAlreadyRejected: T('All other photos are already rejected'),
     rejectUndecided: T('Reject undecided'),
     rejectUndecidedTitle: T('Reject every photo in this scene that you haven’t decided yourself. Your own accepts and rejects, and your favorites, stay as they are.'),
     rejectedUndecided: (n) => T.n(n, 'Rejected {n} undecided photo', 'Rejected {n} undecided photos'),
     noneUndecided: T('No undecided photos in this scene'),
+    stripRowsLabel: T('Image strip rows'),
+    stripRowsTitle: T('Maximum rows in the image strip before scrolling'),
+    stripRowsCount: (n) => T.n(n, '{n} row', '{n} rows'),
+    stripRowsAll: T('All rows'),
     favorite: T('Favorite'),
     savedAsYouGo: T('Saved as you go'),
     skip: T('Skip'),
@@ -88,13 +97,21 @@
   const fill = (s, p) => String(s).replace(/\{(\w+)\}/g, (_, k) => (p && k in p ? String(p[k]) : ''));
   const L = window.KestrelCullLogic;
   const STRIP_GAP = 12;
+  const STRIP_ROW_OPTIONS = [1, 2, 3, 4, 5, 0];
+  const DEFAULT_STRIP_ROWS = 2;
+
+  function normalizeStripRows(v) {
+    if (v === 'all' || v === 0 || v === '0') return 0;
+    const n = Number(v);
+    return Number.isInteger(n) && STRIP_ROW_OPTIONS.includes(n) ? n : DEFAULT_STRIP_ROWS;
+  }
 
   const S = {
     active: false, root: '', el: null,
     session: null, edges: { ...L.DEFAULT_EDGES },
     scope: null,            // Set of file names in play this pass, or null = all
     scenes: [], cur: null, sel: null,
-    group: 'species', filter: 'all', order: 'quality', thumb: 'frame',
+    group: 'species', filter: 'all', order: 'quality', thumb: 'frame', stripRows: DEFAULT_STRIP_ROWS,
     favView: false, view: null, notice: '',
     snaps: new Map(), drag: false, zoom: null, rawZoom: 5,
     focus: null, saveTimer: null, sessionTimer: null,
@@ -354,6 +371,24 @@
     render();
     showToast(TEXT.rejectedUndecided(keys.length), 2200);
   }
+  /** K: reject every photo in the current scene except the currently selected photo. */
+  function rejectOthers() {
+    if (S.favView || !S.cur || !S.sel) return;
+    if (viewPass()) { showToast(fill(TEXT.readOnlyToast, { n: S.view, cur: S.session.current }), 2600); return; }
+    const others = stripRows(S.cur).filter(r => !r.__moved && r !== S.sel);
+    if (!others.length) { showToast(TEXT.noOtherPhotos, 2200); return; }
+    ensureRatingColumns();
+    let changed = 0;
+    for (const r of others) {
+      if (decisionOf(r) !== 'reject' || !isManual(r)) changed += 1;
+      r.culled = 'reject';
+      r.culled_origin = 'manual';
+    }
+    if (!changed) { showToast(TEXT.othersAlreadyRejected, 2200); return; }
+    queueSave();
+    render();
+    showToast(TEXT.rejectedOthers(changed), 2200);
+  }
   function flip(r) { if (r) setDecision(r, decisionOf(r) === 'accept' ? 'reject' : 'accept'); }
 
   /** F toggles the favorite; Shift+F (`best`) toggles Best. A `click` on the pill cycles instead. */
@@ -561,8 +596,9 @@
       </div>
       <div class="cm-info"></div>
       <div class="cm-stripbar"><span class="cm-stripcount"></span>
-        <span class="cm-allbtns"><button type="button" class="k-btn--quiet" data-act="all" data-v="accept"></button><button type="button" class="k-btn--quiet" data-act="all" data-v="reject"></button><button type="button" class="k-btn--quiet" data-act="all" data-v="undecided"></button></span>
+        <span class="cm-allbtns"><button type="button" class="k-btn--quiet" data-act="all" data-v="accept"></button><button type="button" class="k-btn--quiet" data-act="all" data-v="reject"></button><button type="button" class="k-btn--quiet" data-act="all" data-v="others"></button><button type="button" class="k-btn--quiet" data-act="all" data-v="undecided"></button></span>
         <span class="cm-stripctl">
+          <select class="cm-rows" data-opt="stripRows"></select>
           <div class="k-seg" role="group" data-seg="order"><button type="button" data-v="quality"></button><button type="button" data-v="time"></button></div>
           <div class="k-seg" role="group" data-seg="thumb"><button type="button" data-v="frame"></button><button type="button" data-v="bird"></button></div>
         </span>
@@ -598,8 +634,19 @@
     el('.cm-saved').textContent = TEXT.savedAsYouGo;
     el('[data-act="all"][data-v="accept"]').innerHTML = `${escapeHtml(TEXT.acceptAll)} <span data-keys="accept" data-keys-prefix="Shift" data-keys-first></span>`;
     el('[data-act="all"][data-v="reject"]').innerHTML = `${escapeHtml(TEXT.rejectAll)} <span data-keys="reject" data-keys-prefix="Shift" data-keys-first></span>`;
+    el('[data-act="all"][data-v="others"]').innerHTML = `${escapeHtml(TEXT.rejectOthers)} <span data-keys="rejectOthers" data-keys-first></span>`;
+    el('[data-act="all"][data-v="others"]').title = TEXT.rejectOthersTitle;
     el('[data-act="all"][data-v="undecided"]').innerHTML = `${escapeHtml(TEXT.rejectUndecided)} <span data-keys="rejectUndecided" data-keys-first></span>`;
     el('[data-act="all"][data-v="undecided"]').title = TEXT.rejectUndecidedTitle;
+    const rowsSel = el('.cm-rows');
+    rowsSel.setAttribute('aria-label', TEXT.stripRowsLabel);
+    rowsSel.title = TEXT.stripRowsTitle;
+    for (const n of STRIP_ROW_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = String(n);
+      opt.textContent = n > 0 ? TEXT.stripRowsCount(n) : TEXT.stripRowsAll;
+      rowsSel.appendChild(opt);
+    }
     KestrelKeys.paint(root);
     document.body.appendChild(root);
     wireEvents();
@@ -791,6 +838,8 @@
   function renderStripBar() {
     el('[data-seg="order"]').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === S.order));
     el('[data-seg="thumb"]').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === S.thumb));
+    const rowsSel = el('.cm-rows');
+    if (rowsSel) rowsSel.value = String(normalizeStripRows(S.stripRows));
     S.el.querySelectorAll('[data-act="all"]').forEach((b) => { b.disabled = !!(viewPass() || S.favView || !S.cur); });
     const c = el('.cm-stripcount');
     if (S.favView) { c.textContent = T.n(currentList().length, '{n} favorite', '{n} favorites'); return; }
@@ -868,10 +917,11 @@
     }
     const width = Math.max(320, (strip.clientWidth || (S.el.clientWidth - 320)) - 22);
     const minW = S.thumb === 'frame' ? 96 : 76, maxW = S.thumb === 'frame' ? 176 : 128;
-    const lay = L.stripLayout(list.length, width, minW, maxW, STRIP_GAP);
+    const maxRows = normalizeStripRows(S.stripRows);
+    const lay = L.stripLayout(list.length, width, minW, maxW, STRIP_GAP, maxRows);
     strip.style.gridTemplateColumns = `repeat(auto-fill, ${lay.w}px)`;
     const cardH = (S.thumb === 'frame' ? Math.round((lay.w * 2) / 3) : lay.w) + 22;
-    strip.style.maxHeight = `${3 * cardH + 2 * STRIP_GAP + 25}px`;
+    strip.style.maxHeight = maxRows > 0 ? `${maxRows * cardH + (maxRows - 1) * STRIP_GAP + 25}px` : '';
     for (const r of list) strip.appendChild(buildCard(r, lay.w));
     renderBands(strip);
     if (!S.favView && !viewPass() && S.cur && snapshot(S.cur).divider != null) {
@@ -1043,9 +1093,9 @@
 
   function keepVisible(card) {
     const strip = el('.cm-strip');
-    if (card.offsetTop < strip.scrollTop) strip.scrollTop = card.offsetTop - 6;
-    else if (card.offsetTop + card.offsetHeight > strip.scrollTop + strip.clientHeight) {
-      strip.scrollTop = card.offsetTop + card.offsetHeight - strip.clientHeight + 6;
+    if (card.offsetTop - 11 < strip.scrollTop) strip.scrollTop = Math.max(0, card.offsetTop - 11);
+    else if (card.offsetTop + card.offsetHeight + 14 > strip.scrollTop + strip.clientHeight) {
+      strip.scrollTop = card.offsetTop + card.offsetHeight - strip.clientHeight + 14;
     }
   }
 
@@ -1086,7 +1136,11 @@
     else if (act === 'skip') step(1);
     else if (act === 'exit') exit();
     else if (act === 'set') setDecision(S.sel, a.dataset.v);
-    else if (act === 'all') (a.dataset.v === 'undecided' ? rejectUndecided() : setScene(a.dataset.v));
+    else if (act === 'all') {
+      if (a.dataset.v === 'undecided') rejectUndecided();
+      else if (a.dataset.v === 'others') rejectOthers();
+      else setScene(a.dataset.v);
+    }
     else if (act === 'favview') {
       S.favView = !S.favView;
       S.sel = currentList()[0] || (S.favView ? null : S.sel);
@@ -1108,6 +1162,21 @@
     render();
   }
 
+  function onChange(e) {
+    const sel = e.target.closest?.('.cm-rows');
+    if (!sel) return;
+    S.stripRows = normalizeStripRows(sel.value);
+    if (typeof mergeSetting === 'function') {
+      try { mergeSetting('cull_mode_strip_rows', S.stripRows); } catch (err) { console.warn('[cull] could not remember strip rows', err); }
+    } else {
+      try { const st = loadSettings(); st.cull_mode_strip_rows = S.stripRows; saveSettings(st); } catch (err) { console.warn('[cull] could not remember strip rows', err); }
+    }
+    sel.blur?.();
+    renderStrip();
+    const selCard = S.sel && S.el.querySelector(`.cm-card[data-key="${CSS.escape(S.sel.filename)}"]`);
+    if (selCard) keepVisible(selCard);
+  }
+
   function onKey(e) {
     if (!S.active) return;
     if (document.querySelector('dialog[open]') || KestrelCullTour.active()) return;
@@ -1123,7 +1192,7 @@
       flip: () => flip(r),
       accept: () => (sh ? setScene('accept') : setDecision(r, 'accept')),
       reject: () => (sh ? setScene('reject') : setDecision(r, 'reject')),
-      acceptAll: () => setScene('accept'), rejectAll: () => setScene('reject'), rejectUndecided: () => rejectUndecided(),
+      acceptAll: () => setScene('accept'), rejectAll: () => setScene('reject'), rejectOthers: () => rejectOthers(), rejectUndecided: () => rejectUndecided(),
       favorite: () => toggleFavorite(r, sh), bestFavorite: () => toggleFavorite(r, true), focusBird: () => { focusBird(); },
       confirmNext: () => (sh ? makeMainBird() : confirmNext()), cullMainBird: () => makeMainBird(),
       nextScene: () => step(sh || hit.ctrl ? -1 : 1), prevScene: () => step(-1),
@@ -1201,6 +1270,7 @@
 
   function wireEvents() {
     S.el.addEventListener('click', onClick);
+    S.el.addEventListener('change', onChange);
     S.el.addEventListener('mouseover', onMouseOver);
     S.el.addEventListener('mousedown', onMouseDown);
     window.addEventListener('mousemove', onMouseMove);
@@ -1265,6 +1335,7 @@
     S.keyboardPreview = false; S.pointer = null;
     S.order = getSetting('cull_mode_order', 'quality') === 'time' ? 'time' : 'quality';
     S.thumb = getSetting('cull_mode_thumb', 'frame') === 'bird' ? 'bird' : 'frame';
+    S.stripRows = normalizeStripRows(getSetting('cull_mode_strip_rows', DEFAULT_STRIP_ROWS));
     ensureRatingColumns();
     await Promise.all([loadEdges(), loadSession()]);
     buildShell();
