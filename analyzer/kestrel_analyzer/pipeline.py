@@ -1544,6 +1544,65 @@ class AnalysisPipeline:
                 if use_io_pool
                 else None
             )
+
+            # Time-throttled database persistence for large folders:
+            # First 10 images save immediately for responsive live UI updates;
+            # subsequent rows batch in memory and flush at most every ~2.0s (or
+            # immediately on pause, cancel, GPU-loss stop, error, or completion),
+            # eliminating O(N^2) pandas concat + full-CSV rewrites on large shoots.
+            _DB_IMMEDIATE_SAVE_COUNT = 10
+            try:
+                _db_save_interval = float(
+                    os.environ.get("KESTREL_DB_SAVE_INTERVAL_SEC", "2.0")
+                )
+            except (TypeError, ValueError):
+                _db_save_interval = 2.0
+            if _db_save_interval != _db_save_interval or _db_save_interval < 0.0:
+                _db_save_interval = 0.0
+            pending_rows: List[dict] = []
+            db_dirty = False
+            last_db_save_ts = time.monotonic()
+            loop_completed = False
+
+            def _flush_pending_rows() -> None:
+                nonlocal database, pending_rows, db_dirty
+                if not pending_rows:
+                    return
+                rows_df = pd.DataFrame(pending_rows)
+                pending_rows = []
+                if database.empty:
+                    # pandas deprecates concat with an all-empty frame; keep the
+                    # schema's column order and take the rows directly.
+                    database = rows_df.reindex(
+                        columns=database.columns.union(rows_df.columns, sort=False)
+                    )
+                else:
+                    database = pd.concat([database, rows_df], ignore_index=True)
+                db_dirty = True
+
+            def _maybe_save_database(
+                current_idx: int = 0,
+                *,
+                force: bool = False,
+                stage: str = "save_database",
+            ) -> None:
+                nonlocal db_dirty, last_db_save_ts
+                now_ts = time.monotonic()
+                should_save = (
+                    force
+                    or current_idx <= _DB_IMMEDIATE_SAVE_COUNT
+                    or _db_save_interval <= 0.0
+                    or (now_ts - last_db_save_ts) >= _db_save_interval
+                )
+                if not should_save:
+                    return
+                _flush_pending_rows()
+                if not db_dirty:
+                    return
+                if self._save_database_soft(database, db_path, stage):
+                    db_dirty = False
+                    last_db_save_ts = time.monotonic()
+
             try:
                 for idx, stage_item in enumerate(stage_iter, start=1):
                     decoded = stage_item["decoded"]
@@ -1554,11 +1613,14 @@ class AnalysisPipeline:
                     # was saved, on CPU). Stop here so the caller can continue in a
                     # fresh process; the remaining files are picked up on resume.
                     if stop_on_gpu_loss and self._note_gpu_lost(last_done_file, status_cb, restart_on_cpu_fallback):
+                        _maybe_save_database(force=True)
                         return
                     last_done_file = raw_file
 
-                    # Pause: wait until resume or until cancel_event is set.
-                    if pause_event is not None:
+                    # Pause: flush any buffered rows to disk before waiting, then wait
+                    # until resume or until cancel_event is set.
+                    if pause_event is not None and not pause_event.is_set():
+                        _maybe_save_database(force=True)
                         while not pause_event.is_set():
                             if cancel_event is not None and cancel_event.is_set():
                                 if status_cb:
@@ -1567,6 +1629,7 @@ class AnalysisPipeline:
                             # Wait with timeout to be interruptible
                             pause_event.wait(timeout=0.5)
                     if cancel_event is not None and cancel_event.is_set():
+                        _maybe_save_database(force=True)
                         if status_cb:
                             status_cb('Cancelled')
                         return
@@ -1934,25 +1997,47 @@ class AnalysisPipeline:
                                 coord = getattr(self.sn_sam, "coord", None)
                                 if coord is not None and coord.on_run_failure(det_error) == FailureAction.RECREATE_AND_RETRY:
                                     self.sn_sam.recreate_sessions(target_use_gpu=False)
-                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                try:
+                                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                        img,
+                                        image_path,
+                                        wildlife_enabled=wildlife_enabled,
+                                        threshold=detection_threshold,
+                                        mask_threshold=mask_threshold,
+                                        compact_masks=True,
+                                    )
+                                except TypeError:
+                                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                        img,
+                                        image_path,
+                                        wildlife_enabled=wildlife_enabled,
+                                        threshold=detection_threshold,
+                                        mask_threshold=mask_threshold,
+                                    )
+                            else:
+                                raise det_error
+                        elif not stage_item.get("deferred", True):
+                            try:
+                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.segment_with_resilience(
                                     img,
                                     image_path,
+                                    stage_item.get("animal_dets") or [],
+                                    prepared_sam_input=stage_item.get("sam_input"),
+                                    wildlife_enabled=wildlife_enabled,
+                                    threshold=detection_threshold,
+                                    mask_threshold=mask_threshold,
+                                    compact_masks=True,
+                                )
+                            except TypeError:
+                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.segment_with_resilience(
+                                    img,
+                                    image_path,
+                                    stage_item.get("animal_dets") or [],
+                                    prepared_sam_input=stage_item.get("sam_input"),
                                     wildlife_enabled=wildlife_enabled,
                                     threshold=detection_threshold,
                                     mask_threshold=mask_threshold,
                                 )
-                            else:
-                                raise det_error
-                        elif not stage_item.get("deferred", True):
-                            masks, pred_boxes, pred_class, pred_score = self.sn_sam.segment_with_resilience(
-                                img,
-                                image_path,
-                                stage_item.get("animal_dets") or [],
-                                prepared_sam_input=stage_item.get("sam_input"),
-                                wildlife_enabled=wildlife_enabled,
-                                threshold=detection_threshold,
-                                mask_threshold=mask_threshold,
-                            )
                         else:
                             det_in = decoded.pop("detector_input", None)
                             if det_in is not None:
@@ -1964,6 +2049,35 @@ class AnalysisPipeline:
                                         threshold=detection_threshold,
                                         mask_threshold=mask_threshold,
                                         detector_input=det_in,
+                                        compact_masks=True,
+                                    )
+                                except TypeError:
+                                    try:
+                                        masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                            img,
+                                            image_path,
+                                            wildlife_enabled=wildlife_enabled,
+                                            threshold=detection_threshold,
+                                            mask_threshold=mask_threshold,
+                                            detector_input=det_in,
+                                        )
+                                    except TypeError:
+                                        masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                            img,
+                                            image_path,
+                                            wildlife_enabled=wildlife_enabled,
+                                            threshold=detection_threshold,
+                                            mask_threshold=mask_threshold,
+                                        )
+                            else:
+                                try:
+                                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
+                                        img,
+                                        image_path,
+                                        wildlife_enabled=wildlife_enabled,
+                                        threshold=detection_threshold,
+                                        mask_threshold=mask_threshold,
+                                        compact_masks=True,
                                     )
                                 except TypeError:
                                     masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
@@ -1973,23 +2087,25 @@ class AnalysisPipeline:
                                         threshold=detection_threshold,
                                         mask_threshold=mask_threshold,
                                     )
-                            else:
-                                masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
-                                    img,
-                                    image_path,
-                                    wildlife_enabled=wildlife_enabled,
-                                    threshold=detection_threshold,
-                                    mask_threshold=mask_threshold,
-                                )
                         self._timing_add("detector_sam", _t_stage)
 
                         def extract_crop(i):
-                            crop_bbox = self.sn_sam.get_square_crop_box(masks[i])
+                            img_h_i, img_w_i = img.shape[:2]
+                            mask_i = masks[i]
+                            if mask_i.shape[:2] != (img_h_i, img_w_i):
+                                try:
+                                    crop_bbox = self.sn_sam.get_square_crop_box(
+                                        mask_i, orig_hw=(img_h_i, img_w_i)
+                                    )
+                                except TypeError:
+                                    crop_bbox = self.sn_sam.get_square_crop_box(mask_i)
+                            else:
+                                crop_bbox = self.sn_sam.get_square_crop_box(mask_i)
                             if noauto_linear is not None:
                                 # RAW numpy path — no additional rawpy calls, no full-frame copy,
                                 # and no in-place mutation of ``img``.
                                 stops = self._compute_stops_numpy(
-                                    noauto_linear, masks[i], raw_meter_scale, exposure_quality
+                                    noauto_linear, mask_i, raw_meter_scale, exposure_quality
                                 )
                                 total_scale = float(raw_meter_scale) * (2.0 ** float(stops))
                                 y0, y1 = crop_bbox["y_min"], crop_bbox["y_max"]
@@ -1997,7 +2113,15 @@ class AnalysisPipeline:
                                 corrected_crop = self._apply_crop_numpy(
                                     noauto_linear, (y0, x0, y1, x1), total_scale
                                 )
-                                mask_slice = masks[i][y0:y1, x0:x1]
+                                mh, mw = mask_i.shape[:2]
+                                if (mh, mw) == (img_h_i, img_w_i):
+                                    mask_slice = mask_i[y0:y1, x0:x1]
+                                else:
+                                    my0 = max(0, min(mh - 1, int(round(y0 * mh / img_h_i))))
+                                    my1 = max(my0 + 1, min(mh, int(round(y1 * mh / img_h_i))))
+                                    mx0 = max(0, min(mw - 1, int(round(x0 * mw / img_w_i))))
+                                    mx1 = max(mx0 + 1, min(mw, int(round(x1 * mw / img_w_i))))
+                                    mask_slice = mask_i[my0:my1, mx0:mx1]
                                 quality_crop = cv2.resize(corrected_crop, (1024, 1024))
                                 quality_mask = cv2.resize(mask_slice.astype(np.uint8), (1024, 1024))
                                 total_stops = ec_compose_total_stops(stops, raw_meter_scale)
@@ -2011,11 +2135,11 @@ class AnalysisPipeline:
                                 pipeline_mode = "legacy_auto_bright_v1"
                                 try:
                                     quality_crop, quality_mask = self.sn_sam.get_square_crop(
-                                        masks[i], img, resize=True, bbox=crop_bbox
+                                        mask_i, img, resize=True, bbox=crop_bbox
                                     )
                                 except TypeError:
                                     quality_crop, quality_mask = self.sn_sam.get_square_crop(
-                                        masks[i], img, resize=True
+                                        mask_i, img, resize=True
                                     )
                             return {
                                 "index": i,
@@ -2031,20 +2155,43 @@ class AnalysisPipeline:
                             }
 
                         def gate_and_route(indices):
-                            """Crop + BioCLIP-embed every proposal once, then (from that one
-                            embedding) drop false positives and route bird vs wildlife.
-                            Applies the per-class ``max_bird_crops`` cap in detector-
-                            confidence order. Birds first, then wildlife (as before)."""
+                            """Crop + BioCLIP-embed every proposal once (batched on GPU
+                            multifunction sessions when >1 crop), then drop false positives
+                            and route bird vs wildlife. Applies the per-class ``max_bird_crops``
+                            cap in detector-confidence order. Birds first, then wildlife."""
                             stage_ctx["stage"] = "process_subjects"
                             items = [extract_crop(i) for i in indices]
+                            if not items:
+                                return []
+                            stage_ctx["stage"] = "bioclip_embed"
+                            _t = time.perf_counter()
+                            if len(items) > 1:
+                                crops_batch = [it["quality_crop"] for it in items]
+                                batch_embs = None
+                                try:
+                                    candidate_embs = self.sn_sam.run_with_resilience(
+                                        lambda: self.species_clf.embed(crops_batch)
+                                    )
+                                    if candidate_embs is not None and len(candidate_embs) == len(items):
+                                        batch_embs = candidate_embs
+                                except (TypeError, AttributeError):
+                                    batch_embs = None
+                                if batch_embs is not None:
+                                    for it, emb in zip(items, batch_embs):
+                                        it["embedding"] = emb
+                                else:
+                                    for it in items:
+                                        it["embedding"] = self.sn_sam.run_with_resilience(
+                                            lambda _c=it["quality_crop"]: self.species_clf.embed(_c)[0]
+                                        )
+                            else:
+                                items[0]["embedding"] = self.sn_sam.run_with_resilience(
+                                    lambda _c=items[0]["quality_crop"]: self.species_clf.embed(_c)[0]
+                                )
+                            self._timing_add("bioclip", _t)
+
                             birds, wild = [], []
                             for it in items:
-                                stage_ctx["stage"] = "bioclip_embed"
-                                _t = time.perf_counter()
-                                it["embedding"] = self.sn_sam.run_with_resilience(
-                                    lambda _c=it["quality_crop"]: self.species_clf.embed(_c)[0]
-                                )
-                                self._timing_add("bioclip", _t)
                                 stage_ctx["stage"] = "gate_route"
                                 _t = time.perf_counter()
                                 score = self.animal_gate.animal_score(it["embedding"]) if self.animal_gate else 1.0
@@ -2136,16 +2283,8 @@ class AnalysisPipeline:
                             )
                             _resolve_siglip_frame()
                             stage_ctx["stage"] = "save_database"
-                            entry_df = pd.DataFrame([entry])
-                            if database.empty:
-                                # pandas deprecates concat with an all-empty frame; keep the
-                                # schema's column order and take the row directly.
-                                database = entry_df.reindex(
-                                    columns=database.columns.union(entry_df.columns, sort=False)
-                                )
-                            else:
-                                database = pd.concat([database, entry_df], ignore_index=True)
-                            self._save_database_soft(database, db_path, "save_database")
+                            pending_rows.append(entry)
+                            _maybe_save_database(idx)
                             if frame_store_effective is not None and frame_emb is not None:
                                 frame_store.put(raw_file, {0: frame_emb})
                             self._timing_add("writes", _t_stage)
@@ -2541,16 +2680,8 @@ class AnalysisPipeline:
                         )
 
                         stage_ctx["stage"] = "save_database"
-                        entry_df = pd.DataFrame([entry])
-                        if database.empty:
-                            # pandas deprecates concat with an all-empty frame; keep the
-                            # schema's column order and take the row directly.
-                            database = entry_df.reindex(
-                                columns=database.columns.union(entry_df.columns, sort=False)
-                            )
-                        else:
-                            database = pd.concat([database, entry_df], ignore_index=True)
-                        self._save_database_soft(database, db_path, "save_database")
+                        pending_rows.append(entry)
+                        _maybe_save_database(idx)
                         # Never raises: embeddings are a best-effort sidecar.
                         emb_store.put(
                             raw_file,
@@ -2602,6 +2733,7 @@ class AnalysisPipeline:
                         # image's fault: don't record an Error row; stop so the
                         # image is retried by the next process.
                         if stop_on_gpu_loss and is_device_lost(e) and self._gpu_in_use():
+                            _maybe_save_database(force=True)
                             self._record_gpu_lost(raw_file, str(e), status_cb)
                             return
                         frame_failed = True
@@ -2634,19 +2766,14 @@ class AnalysisPipeline:
                         entry["scene_count"] = scene_count
                         entry["species"] = "Error"
                         entry["similar"] = False
-                        entry_df = pd.DataFrame([entry])
-                        if database.empty:
-                            # pandas deprecates concat with an all-empty frame; keep the
-                            # schema's column order and take the row directly.
-                            database = entry_df.reindex(
-                                columns=database.columns.union(entry_df.columns, sort=False)
-                            )
-                        else:
-                            database = pd.concat([database, entry_df], ignore_index=True)
+                        pending_rows.append(entry)
+                        _flush_pending_rows()
                         # Must not raise: this is already the error path, and an
                         # escaping exception here has no handler left and would end
                         # the run while reporting the wrong cause.
-                        self._save_database_soft(database, db_path, "save_error_entry")
+                        if self._save_database_soft(database, db_path, "save_error_entry"):
+                            db_dirty = False
+                            last_db_save_ts = time.monotonic()
                         stop_run = errors.record_error(decode_error=decoded["error"] is not None)
                         self.error_count = errors.total
                         if stop_run:
@@ -2700,7 +2827,11 @@ class AnalysisPipeline:
                         except Exception: pass
                     except Exception:
                         pass
+                _flush_pending_rows()
+                loop_completed = True
             finally:
+                if not loop_completed:
+                    _maybe_save_database(force=True)
                 try:
                     stage_iter.close()
                 except Exception:

@@ -288,7 +288,9 @@ def compute_stops_numpy_solver(
         if not mask_bool.any():
             return 0.0
 
-        # --- extract crop bounding box ---
+        # --- extract crop bounding box (supports compact masks smaller than noauto_linear) ---
+        mh, mw = mask_bool.shape[:2]
+        ih, iw = noauto_linear.shape[:2]
         rows = np.any(mask_bool, axis=1)
         cols = np.any(mask_bool, axis=0)
         r0, r1 = int(np.argmax(rows)), int(len(rows) - 1 - np.argmax(rows[::-1]))
@@ -296,8 +298,16 @@ def compute_stops_numpy_solver(
         r1 += 1
         c1 += 1
 
-        crop_linear = noauto_linear[r0:r1, c0:c1]
-        crop_mask   = mask_bool[r0:r1, c0:c1]
+        if (mh, mw) == (ih, iw):
+            crop_linear = noauto_linear[r0:r1, c0:c1]
+            crop_mask = mask_bool[r0:r1, c0:c1]
+        else:
+            nr0 = max(0, min(ih - 1, int(round(r0 * ih / mh))))
+            nr1 = max(nr0 + 1, min(ih, int(round(r1 * ih / mh))))
+            nc0 = max(0, min(iw - 1, int(round(c0 * iw / mw))))
+            nc1 = max(nc0 + 1, min(iw, int(round(c1 * iw / mw))))
+            crop_linear = noauto_linear[nr0:nr1, nc0:nc1]
+            crop_mask = mask_bool[r0:r1, c0:c1]
 
         # --- downsample for solver iterations ---
         ch, cw = crop_linear.shape[:2]
@@ -311,7 +321,14 @@ def compute_stops_numpy_solver(
             ).astype(bool)
         else:
             crop_small = crop_linear
-            mask_small = crop_mask
+            if crop_mask.shape[:2] != crop_small.shape[:2]:
+                mask_small = cv2.resize(
+                    crop_mask.astype(np.uint8),
+                    (crop_small.shape[1], crop_small.shape[0]),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
+            else:
+                mask_small = crop_mask
 
         if not mask_small.any():
             mask_small = np.ones(crop_small.shape[:2], dtype=bool)

@@ -21,8 +21,35 @@ print(os.listdir("sample_sets"))
 # Build datas list with proper sample_sets bundling using Tree()
 # models/ includes MegaDetector + SAM-HQ ONNX (models/speciesnet/), the BioCLIP 2 species head,
 # gate and wildlife labels (models/bioclip/, ~330 MB), SigLIP 2 for smart search and the head /
-# occlusion probes (models/siglip/, ~359 MB) and the quality model (models/quality/).
-datas = [('models', 'models'), ('kestrel_telemetry.py', '.'), ('build_attestation.py', '.'), ('folder_inspector.py', '.'), ('cli.py', '.'), ('VERSION.txt', '.'), ('VERSION_NUMBER.txt', '.'), ('kestrel_analyzer', 'kestrel_analyzer'), ('visualizer.html', '.'), ('css', 'css'), ('js', 'js'), ('csv_parser.js', '.'), ('logo.png', '.'), ('perch-logo.png', '.'), ('whatsnew-bird.jpg', '.'), ('logo.ico', '.'), ('settings_utils.py', '.'), ('editor_launch.py', '.'), ('queue_manager.py', '.'), ('api_bridge.py', '.'), ('settings_bridge.py', '.'), ('ui_language.py', '.'), ('i18n', 'i18n'), ('bird_catalog_bridge.py', '.'), ('favorites_bridge.py', '.'), ('perch_sync.py', '.'), ('analysis_options.py', '.'), ('advanced_diagnostics.py', '.'), ('diagnostics_bridge.py', '.'), ('editor_bridge.py', '.'), ('video_bridge.py', '.'), ('video_library.py', '.'), ('media_server.py', '.'), ('cull_session.py', '.'), ('photo_stats.py', '.'), ('stats_bridge.py', '.'), ('stats_sync.py', '.'), ('rewind.py', '.'), ('local_server.py', '.'), ('mac_sandbox.py', '.'), ('mac_oauth.py', '.'), ('dist_channel.py', '.'), ('dist_channel.txt', '.')]
+# occlusion probes (models/siglip/, ~359 MB), the quality model (models/quality/), and pre-compiled
+# Apple Silicon CoreML bundles (models/coreml/*.mlmodelc). When a pre-compiled .mlmodelc exists in
+# models/coreml/, omit its sibling .mlpackage so the .app stays compact and cold-starts instantly.
+_model_datas = []
+if os.path.isdir('models'):
+    for _entry in sorted(os.listdir('models')):
+        _src = os.path.join('models', _entry)
+        if _entry == 'coreml' and os.path.isdir(_src):
+            _coreml_entries = sorted(os.listdir(_src))
+            _compiled_stems = {
+                name[:-len('.mlmodelc')]
+                for name in _coreml_entries
+                if name.endswith('.mlmodelc') and os.path.isdir(os.path.join(_src, name))
+            }
+            for _cm in _coreml_entries:
+                if _cm.endswith('.mlpackage') and _cm[:-len('.mlpackage')] in _compiled_stems:
+                    print(f'[spec] Skipping duplicate {_cm} (pre-compiled .mlmodelc bundled)')
+                    continue
+                _cm_src = os.path.join(_src, _cm)
+                _cm_dst = os.path.join('models', 'coreml', _cm) if os.path.isdir(_cm_src) else os.path.join('models', 'coreml')
+                _model_datas.append((_cm_src, _cm_dst))
+        elif os.path.isdir(_src):
+            _model_datas.append((_src, os.path.join('models', _entry)))
+        else:
+            _model_datas.append((_src, 'models'))
+else:
+    _model_datas.append(('models', 'models'))
+
+datas = _model_datas + [('kestrel_telemetry.py', '.'), ('build_attestation.py', '.'), ('folder_inspector.py', '.'), ('cli.py', '.'), ('VERSION.txt', '.'), ('VERSION_NUMBER.txt', '.'), ('kestrel_analyzer', 'kestrel_analyzer'), ('visualizer.html', '.'), ('css', 'css'), ('js', 'js'), ('csv_parser.js', '.'), ('logo.png', '.'), ('perch-logo.png', '.'), ('whatsnew-bird.jpg', '.'), ('logo.ico', '.'), ('settings_utils.py', '.'), ('editor_launch.py', '.'), ('queue_manager.py', '.'), ('api_bridge.py', '.'), ('settings_bridge.py', '.'), ('ui_language.py', '.'), ('i18n', 'i18n'), ('bird_catalog_bridge.py', '.'), ('favorites_bridge.py', '.'), ('perch_sync.py', '.'), ('analysis_options.py', '.'), ('advanced_diagnostics.py', '.'), ('diagnostics_bridge.py', '.'), ('editor_bridge.py', '.'), ('video_bridge.py', '.'), ('video_library.py', '.'), ('media_server.py', '.'), ('cull_session.py', '.'), ('photo_stats.py', '.'), ('stats_bridge.py', '.'), ('stats_sync.py', '.'), ('rewind.py', '.'), ('local_server.py', '.'), ('mac_sandbox.py', '.'), ('mac_oauth.py', '.'), ('dist_channel.py', '.'), ('dist_channel.txt', '.')]
 
 # CI generates build_attestation.json with the HMAC attestation for official builds.
 # Source builds and dev workflows skip generation, in which case the bundle just

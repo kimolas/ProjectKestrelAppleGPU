@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -184,11 +186,92 @@ MODEL_SPECS = {
 }
 
 
-def _convert_sam_dec(src: Path, dst: Path) -> None:
-    """Convert SAM-HQ decoder subgraph (iou_predictions, low_res_masks) for single-box prompts.
+def _make_static_batch_bioclip(src: Path, batch_size: int) -> onnx.ModelProto:
+    """Fold wdq16 BioCLIP 2 ONNX to FP32 and specialize static batch=1 shapes to ``batch_size``."""
+    m = _fold_wdq16_to_fp32(src)
+    if batch_size != 1:
+        shape_map = {
+            (1, 1024, -1): (batch_size, 1024, 256),
+            (257, 1, 3072): (257, batch_size, 3072),
+            (1, 257, 1, 3, 1024): (1, 257, batch_size, 3, 1024),
+            (257, 1, 16, 64): (257, batch_size, 16, 64),
+            (257, 1024): (257 * batch_size, 1024),
+            (257, 1, 1024): (257, batch_size, 1024),
+            (1, 257, 4096): (batch_size, 257, 4096),
+            (1, 257, 1024): (batch_size, 257, 1024),
+        }
+        for idx, t in enumerate(list(m.graph.initializer)):
+            if t.name == "/Expand_output_0__h":
+                arr = numpy_helper.to_array(t)
+                tiled = np.tile(arr, (batch_size, 1, 1))
+                m.graph.initializer[idx].CopyFrom(numpy_helper.from_array(tiled, name=t.name))
+            elif t.data_type in (TensorProto.INT64, TensorProto.INT32):
+                arr = numpy_helper.to_array(t)
+                if arr.ndim == 1:
+                    tup = tuple(int(x) for x in arr.tolist())
+                    if tup in shape_map:
+                        new_arr = np.array(shape_map[tup], dtype=arr.dtype)
+                        m.graph.initializer[idx].CopyFrom(numpy_helper.from_array(new_arr, name=t.name))
+    for n in m.graph.node:
+        if n.op_type == "Reshape":
+            for a in list(n.attribute):
+                if a.name == "allowzero":
+                    n.attribute.remove(a)
+    m.graph.input[0].type.tensor_type.shape.dim[0].dim_value = batch_size
+    m.graph.output[0].type.tensor_type.shape.dim[0].dim_value = batch_size
+    return m
 
-    Drops the dynamic orig_im_size Resize node (which runs on CPU in OpenCV at 1.0000 IoU
-    parity in ~6 ms) so the transformer decoder executes on Apple Metal GPU in ~15 ms.
+
+def _save_multifunction_batches(batch_pkgs: dict[int, Path], dst: Path) -> None:
+    """Combine per-batch static MLPackages into one weight-shared multifunction MLPackage."""
+    desc = ct.utils.MultiFunctionDescriptor()
+    for b, pkg_path in sorted(batch_pkgs.items()):
+        desc.add_function(str(pkg_path), src_function_name="main", target_function_name=f"b{b}")
+    desc.default_function_name = "b1"
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ct.utils.save_multifunction(desc, str(dst))
+
+
+def _convert_bioclip_multifunction(src: Path, dst: Path, batch_sizes=(1, 2, 4)) -> None:
+    """Convert BioCLIP 2 into a single weight-shared multifunction MLPackage (b1, b2, b4).
+
+    Using static per-batch functions preserves full Metal GPU kernel fusion for B=1
+    (38 ms vs 59 ms with EnumeratedShapes) while enabling faster batched GPU runs
+    for multi-bird frames (B=2, B=4) with zero weight duplication.
+    """
+    work_dir = Path(tempfile.mkdtemp(prefix="kestrel_bioclip_mf_"))
+    try:
+        batch_pkgs: dict[int, Path] = {}
+        for b in batch_sizes:
+            onnx_b = _make_static_batch_bioclip(src, b)
+            pt_model = onnx2torch_convert(onnx_b).eval()
+            with torch.no_grad():
+                traced = torch.jit.trace(pt_model, torch.zeros((b, 3, 224, 224), dtype=torch.float32))
+            mlmodel = ct.convert(
+                traced,
+                inputs=[ct.TensorType(name="image", shape=(b, 3, 224, 224), dtype=np.float32)],
+                convert_to="mlprogram",
+                compute_precision=ct.precision.FLOAT16,
+                compute_units=ct.ComputeUnit.ALL,
+                minimum_deployment_target=ct.target.macOS15,
+            )
+            p = work_dir / f"bioclip2_b{b}.mlpackage"
+            mlmodel.save(str(p))
+            batch_pkgs[b] = p
+        _save_multifunction_batches(batch_pkgs, dst)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _convert_sam_dec(src: Path, dst: Path, batch_sizes=(1, 2, 4)) -> None:
+    """Convert SAM-HQ decoder subgraph (iou_predictions, low_res_masks) as a
+    weight-shared multifunction MLPackage supporting B ∈ {1, 2, 4} prompt boxes.
+
+    Drops the dynamic orig_im_size Resize node (mask unpad/resize runs in OpenCV
+    at 1024-px or full resolution) so the transformer decoder executes on Apple
+    Metal GPU in ~7.5 ms (B=1), ~10 ms (B=2), or ~15 ms (B=4 = 3.75 ms/box).
     """
     with tempfile.NamedTemporaryFile(suffix=".onnx", delete=False) as tf:
         tmp_onnx = Path(tf.name)
@@ -211,35 +294,88 @@ def _convert_sam_dec(src: Path, dst: Path) -> None:
         tmp_onnx.unlink(missing_ok=True)
 
     pt_model = onnx2torch_convert(sub).eval()
-    example_inputs = (
-        torch.randn(1, 256, 64, 64, dtype=torch.float32),
-        torch.randn(1, 1, 64, 64, 160, dtype=torch.float32),
-        torch.tensor([[[100.0, 100.0], [400.0, 400.0]]], dtype=torch.float32),
-        torch.tensor([[2.0, 3.0]], dtype=torch.float32),
-        torch.zeros(1, 1, 256, 256, dtype=torch.float32),
-        torch.zeros(1, dtype=torch.float32),
-    )
-    with torch.no_grad():
-        traced = torch.jit.trace(pt_model, example_inputs)
+    work_dir = Path(tempfile.mkdtemp(prefix="kestrel_samdec_mf_"))
+    try:
+        batch_pkgs: dict[int, Path] = {}
+        emb = torch.randn(1, 256, 64, 64, dtype=torch.float32)
+        interm = torch.randn(1, 1, 64, 64, 160, dtype=torch.float32)
+        for b in batch_sizes:
+            example_inputs = (
+                emb,
+                interm,
+                torch.tensor([[[100.0 + i * 20.0, 100.0], [400.0, 400.0]] for i in range(b)], dtype=torch.float32),
+                torch.tensor([[2.0, 3.0]] * b, dtype=torch.float32),
+                torch.zeros(b, 1, 256, 256, dtype=torch.float32),
+                torch.zeros(b, dtype=torch.float32),
+            )
+            with torch.no_grad():
+                traced = torch.jit.trace(pt_model, example_inputs)
 
-    mlmodel = ct.convert(
-        traced,
-        source="pytorch",
-        convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
-        compute_units=ct.ComputeUnit.CPU_AND_GPU,
-        minimum_deployment_target=ct.target.macOS15,
-        inputs=[
-            ct.TensorType(name="image_embeddings", shape=(1, 256, 64, 64), dtype=np.float32),
-            ct.TensorType(name="interm_embeddings", shape=(1, 1, 64, 64, 160), dtype=np.float32),
-            ct.TensorType(name="point_coords", shape=(1, 2, 2), dtype=np.float32),
-            ct.TensorType(name="point_labels", shape=(1, 2), dtype=np.float32),
-            ct.TensorType(name="mask_input", shape=(1, 1, 256, 256), dtype=np.float32),
-            ct.TensorType(name="has_mask_input", shape=(1,), dtype=np.float32),
-        ],
-    )
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    mlmodel.save(str(dst))
+            mlmodel = ct.convert(
+                traced,
+                source="pytorch",
+                convert_to="mlprogram",
+                compute_precision=ct.precision.FLOAT16,
+                compute_units=ct.ComputeUnit.CPU_AND_GPU,
+                minimum_deployment_target=ct.target.macOS15,
+                inputs=[
+                    ct.TensorType(name="image_embeddings", shape=(1, 256, 64, 64), dtype=np.float32),
+                    ct.TensorType(name="interm_embeddings", shape=(1, 1, 64, 64, 160), dtype=np.float32),
+                    ct.TensorType(name="point_coords", shape=(b, 2, 2), dtype=np.float32),
+                    ct.TensorType(name="point_labels", shape=(b, 2), dtype=np.float32),
+                    ct.TensorType(name="mask_input", shape=(b, 1, 256, 256), dtype=np.float32),
+                    ct.TensorType(name="has_mask_input", shape=(b,), dtype=np.float32),
+                ],
+            )
+            p = work_dir / f"sam_dec_b{b}.mlpackage"
+            mlmodel.save(str(p))
+            batch_pkgs[b] = p
+        _save_multifunction_batches(batch_pkgs, dst)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def compile_mlpackage(mlpkg: Path, out_dir: Path, force: bool = False) -> Path:
+    """Pre-compile ``.mlpackage`` into ``.mlmodelc`` for instant cold-launch loading."""
+    target = out_dir / f"{mlpkg.stem}.mlmodelc"
+    if target.is_dir() and (target / "coremldata.bin").is_file() and not force:
+        print(f"[skip]    compile {mlpkg.name}: {target.name} already exists")
+        return target
+    t0 = time.perf_counter()
+    if target.exists():
+        shutil.rmtree(target)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Prefer CoreML.framework compileModelAtURL (works without full Xcode installed).
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "analyzer"))
+    from kestrel_analyzer.ml import coreml_backend
+    import ctypes
+
+    bridge = coreml_backend._get_bridge()
+    if bridge is None:
+        subprocess.run(["xcrun", "coremlcompiler", "compile", str(mlpkg), str(out_dir)], check=True)
+    else:
+        pool = bridge.pool_push()
+        try:
+            err = ctypes.c_void_p(0)
+            compiled_url = bridge.send(
+                bridge.cls("MLModel"),
+                "compileModelAtURL:error:",
+                (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                ctypes.c_void_p,
+                bridge.nsurl_file(mlpkg),
+                ctypes.byref(err),
+            )
+            if not compiled_url:
+                raise RuntimeError(f"compileModelAtURL failed for {mlpkg.name}: {bridge.error_desc(err)}")
+            temp_c = Path(bridge.py_str(bridge.send(compiled_url, "path")))
+        finally:
+            bridge.pool_drain(pool)
+        try:
+            shutil.copytree(temp_c, target)
+        finally:
+            shutil.rmtree(temp_c, ignore_errors=True)
+    print(f"[compile] {mlpkg.name} -> {target.name} in {time.perf_counter() - t0:.1f}s", flush=True)
+    return target
 
 
 def convert_one(name: str, models_dir: Path, out_dir: Path, force: bool = False) -> bool:
@@ -255,8 +391,14 @@ def convert_one(name: str, models_dir: Path, out_dir: Path, force: bool = False)
 
     t0 = time.perf_counter()
     if name == "sam_dec":
-        print(f"[convert] {name} ({src.name}, low-res single-box subgraph) -> {dst} ...", flush=True)
+        print(f"[convert] {name} ({src.name}, multifunction b1/b2/b4 low-res subgraph) -> {dst} ...", flush=True)
         _convert_sam_dec(src, dst)
+        print(f"[done]    {name} saved in {time.perf_counter() - t0:.1f}s", flush=True)
+        return True
+
+    if name == "bioclip2":
+        print(f"[convert] {name} ({src.name}, multifunction b1/b2/b4 static ViT) -> {dst} ...", flush=True)
+        _convert_bioclip_multifunction(src, dst)
         print(f"[done]    {name} saved in {time.perf_counter() - t0:.1f}s", flush=True)
         return True
 
@@ -286,7 +428,8 @@ def main() -> int:
     ap.add_argument("--models-dir", type=Path, default=Path("analyzer/models"))
     ap.add_argument("--out-dir", type=Path, default=Path("analyzer/models/coreml"))
     ap.add_argument("--only", nargs="*", choices=list(MODEL_SPECS.keys()), help="Subset of models to convert")
-    ap.add_argument("--force", action="store_true", help="Overwrite existing .mlpackage bundles")
+    ap.add_argument("--force", action="store_true", help="Overwrite existing .mlpackage / .mlmodelc bundles")
+    ap.add_argument("--compile", action="store_true", help="Also pre-compile .mlpackage -> .mlmodelc")
     args = ap.parse_args()
 
     _patch_converters()
@@ -295,6 +438,10 @@ def main() -> int:
     for name in targets:
         if convert_one(name, args.models_dir, args.out_dir, force=args.force):
             ok += 1
+            if args.compile:
+                mlpkg = args.out_dir / f"{name}.mlpackage"
+                if mlpkg.is_dir():
+                    compile_mlpackage(mlpkg, args.out_dir, force=args.force)
     print(f"\nConverted {ok}/{len(targets)} models into {args.out_dir}")
     return 0 if ok > 0 else 1
 

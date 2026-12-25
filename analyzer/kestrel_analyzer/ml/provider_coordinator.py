@@ -232,10 +232,12 @@ class ProviderCoordinator:
         user_gpu_enabled: bool,
         cfg: Optional[ResilienceConfig] = None,
         status_cb: Optional[_StatusFn] = None,
+        detector_name: str = "",
     ):
         self._user_gpu_enabled = bool(user_gpu_enabled)
         self.cfg = cfg or ResilienceConfig()
         self._status_cb = status_cb
+        self.detector_name = str(detector_name or "")
         self._state = ProviderState.GPU if self._user_gpu_enabled else ProviderState.CPU
         self._cpu_success_streak = 0
         self._current_promote_threshold = self.cfg.initial_promote_threshold

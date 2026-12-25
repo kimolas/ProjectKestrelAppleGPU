@@ -619,11 +619,88 @@ class OnnxMDv1000CedarDetector:
         return {"filepath": filepath, "detections": detections}
 
 
-# Batched prompt decoding is switched off: every box is decoded in its own decoder run. A batched
+# Batched prompt decoding is switched off for stock ONNX Runtime sessions: a batched
 # run on DirectML failed with a device-lost error (887A0005) on frames with many boxes, and one box
 # per run keeps a failure attributable to a single run that can be retried on the CPU. The batching
 # code below is kept; set this to True to use it again on decoders whose graph supports it.
+# Note: native CoreML multifunction decoders (b1/b2/b4) have their own static-shape chunked
+# batching path in ``OnnxSamPredictor.decode_boxes`` that does not touch DirectML.
 _BATCH_DECODE_ENABLED = False
+_COMPACT_MASK_MAX_DIM = 1024
+
+
+def _compact_mask_hw(
+    orig_hw: tuple[int, int],
+    max_dim: int = _COMPACT_MASK_MAX_DIM,
+) -> tuple[int, int]:
+    """Aspect-preserving compact mask ``(H, W)`` bounded by ``max_dim`` on the long side.
+
+    Returns ``orig_hw`` unchanged when ``max(orig_hw) <= max_dim``.
+    """
+    oh, ow = int(orig_hw[0]), int(orig_hw[1])
+    longest = max(oh, ow)
+    if longest <= max_dim or longest <= 0:
+        return (oh, ow)
+    scale = float(max_dim) / float(longest)
+    return (max(1, int(round(oh * scale))), max(1, int(round(ow * scale))))
+
+
+def _postprocess_low_res_mask(
+    lr_2d: np.ndarray,
+    resized_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    img_size: int = 1024,
+) -> np.ndarray:
+    """Reconstruct boolean mask at ``target_hw`` from SAM low-res logits (256x256)."""
+    resized_h, resized_w = int(resized_hw[0]), int(resized_hw[1])
+    tgt_h, tgt_w = int(target_hw[0]), int(target_hw[1])
+    m_full = cv2.resize(lr_2d, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+    m_unpad = m_full[:resized_h, :resized_w]
+    if (resized_h, resized_w) == (tgt_h, tgt_w):
+        return m_unpad > 0.0
+    return cv2.resize(m_unpad, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR) > 0.0
+
+
+def _choose_sam_batch_chunks(
+    n: int,
+    supported_batch_sizes: tuple[int, ...] | list[int],
+) -> list[tuple[int, int]]:
+    """Split ``n`` SAM prompts into ``(actual_count, run_batch_size)`` static chunks.
+
+    For multifunction CoreML decoders ``(1, 2, 4)``, a single ``B=4`` dispatch
+    with 1 dummy padded prompt (14.98 ms) is faster than ``B=2 + B=1``
+    (17.57 ms), so chunks within 1 of the next static batch size pad up.
+    """
+    if n <= 0:
+        return []
+    sizes = sorted({int(b) for b in supported_batch_sizes if int(b) >= 1})
+    if not sizes:
+        sizes = [1]
+    elif 1 not in sizes:
+        sizes.insert(0, 1)
+    if len(sizes) == 1:
+        return [(1, 1)] * n
+
+    chunks: list[tuple[int, int]] = []
+    rem = int(n)
+    max_b = sizes[-1]
+    while rem > 0:
+        if rem >= max_b:
+            chunks.append((max_b, max_b))
+            rem -= max_b
+        elif rem in sizes:
+            chunks.append((rem, rem))
+            rem = 0
+        else:
+            b_up = next((b for b in sizes if b > rem), None)
+            if b_up is not None and (b_up - rem) <= 1:
+                chunks.append((rem, b_up))
+                rem = 0
+            else:
+                b_down = max(b for b in sizes if b < rem)
+                chunks.append((b_down, b_down))
+                rem -= b_down
+    return chunks
 
 
 class OnnxSamPredictor:
@@ -818,6 +895,8 @@ class OnnxSamPredictor:
         box_xyxy: tuple,
         resized_hw: tuple,
         original_hw: tuple,
+        *,
+        compact_masks: bool = False,
     ) -> tuple[np.ndarray, float]:
         """
         Decode a bounding-box prompt to a mask.
@@ -826,9 +905,11 @@ class OnnxSamPredictor:
             image_embeddings, interm_embeddings: from encode()
             box_xyxy: (x1, y1, x2, y2) in original pixel space (absolute coords)
             resized_hw, original_hw: from encode()
+            compact_masks: if True, reconstruct boolean masks at aspect-preserving
+                <=1024 px resolution instead of full camera resolution.
 
         Returns:
-            (mask bool HxW at original resolution, iou float)
+            (mask bool HxW, iou float)
         """
         orig_h, orig_w = original_hw
         resized_h, resized_w = resized_hw
@@ -852,18 +933,21 @@ class OnnxSamPredictor:
             original_hw=original_hw,
         )
         outs = self._dec_session.run(None, feed)
+        target_hw = _compact_mask_hw(original_hw) if compact_masks else original_hw
         if len(outs) == 2:
             # Low-res CoreML decoder: (iou_predictions [1,1], low_res_masks [1,1,256,256]).
-            # Reconstruct full-resolution mask via bilinear unpad+upscale (1.000 IoU vs ORT).
             iou_out, low_res = outs
-            lr = low_res[0, 0]
-            m_full = cv2.resize(lr, (self._IMG_SIZE, self._IMG_SIZE), interpolation=cv2.INTER_LINEAR)
-            m_unpad = m_full[:resized_h, :resized_w]
-            mask = cv2.resize(m_unpad, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR) > 0.0
+            mask = _postprocess_low_res_mask(low_res[0, 0], resized_hw, target_hw, self._IMG_SIZE)
             iou = float(iou_out[0, 0])
             return mask, iou
         masks_out, iou_out, _ = outs
         mask = masks_out[0, 0] > 0.0
+        if compact_masks and mask.shape[:2] != target_hw:
+            mask = cv2.resize(
+                mask.astype(np.uint8),
+                (target_hw[1], target_hw[0]),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
         iou = float(iou_out[0, 0])
         return mask, iou
 
@@ -874,17 +958,88 @@ class OnnxSamPredictor:
         boxes_xyxy: list[tuple[int, int, int, int]],
         resized_hw: tuple,
         original_hw: tuple,
+        *,
+        compact_masks: bool = False,
     ) -> list[tuple[np.ndarray, float]]:
         """
         Batch decode multiple bounding-box prompts to masks for one image.
 
         Returns:
-            List of (mask bool HxW at original resolution, iou float), one per box.
+            List of (mask bool HxW, iou float), one per box.
         """
         if not boxes_xyxy:
             return []
         if len(boxes_xyxy) == 1:
-            return [self.decode_box(image_embeddings, interm_embeddings, boxes_xyxy[0], resized_hw, original_hw)]
+            return [
+                self.decode_box(
+                    image_embeddings,
+                    interm_embeddings,
+                    boxes_xyxy[0],
+                    resized_hw,
+                    original_hw,
+                    compact_masks=compact_masks,
+                )
+            ]
+
+        orig_h, orig_w = original_hw
+        resized_h, resized_w = resized_hw
+        target_hw = _compact_mask_hw(original_hw) if compact_masks else original_hw
+
+        # Static multifunction CoreML decoder path (b1/b2/b4): chunk boxes into
+        # compiled static batch sizes (padding 3->4 since B=4 beats B=2+B=1 on Metal).
+        dec_session = getattr(self, "_dec_session", None)
+        dec_input_shapes = getattr(self, "_decoder_input_shapes", None) or {}
+        supported_bs = tuple(getattr(dec_session, "supported_batch_sizes", (1,)))
+        if (
+            dec_session is not None
+            and len(supported_bs) > 1
+            and "orig_im_size" not in dec_input_shapes
+            and not self._batch_decode_runtime_failed
+        ):
+            results: list[tuple[np.ndarray, float]] = []
+            offset = 0
+            for actual, bsz in _choose_sam_batch_chunks(len(boxes_xyxy), supported_bs):
+                chunk_boxes = boxes_xyxy[offset : offset + actual]
+                offset += actual
+                box_pts = np.zeros((bsz, 2, 2), dtype=np.float32)
+                for i, (x1, y1, x2, y2) in enumerate(chunk_boxes):
+                    box_pts[i, 0, 0] = x1 * resized_w / orig_w
+                    box_pts[i, 0, 1] = y1 * resized_h / orig_h
+                    box_pts[i, 1, 0] = x2 * resized_w / orig_w
+                    box_pts[i, 1, 1] = y2 * resized_h / orig_h
+                for pad_i in range(actual, bsz):
+                    box_pts[pad_i] = box_pts[actual - 1]
+                point_labels = np.tile(np.array([[2.0, 3.0]], dtype=np.float32), (bsz, 1))
+                feed = self._build_decoder_inputs(
+                    image_embeddings=image_embeddings,
+                    interm_embeddings=interm_embeddings,
+                    point_coords=box_pts,
+                    point_labels=point_labels,
+                    batch=bsz,
+                    resized_hw=resized_hw,
+                    original_hw=original_hw,
+                )
+                outs = self._dec_session.run(None, feed)
+                if len(outs) == 2:
+                    iou_out, low_res = outs
+                    for i in range(actual):
+                        mask = _postprocess_low_res_mask(
+                            low_res[i, 0], resized_hw, target_hw, self._IMG_SIZE
+                        )
+                        results.append((mask, float(iou_out[i, 0])))
+                else:
+                    masks_out, iou_out, _ = outs
+                    for i in range(actual):
+                        mask = masks_out[i, 0] > 0.0
+                        if compact_masks and mask.shape[:2] != target_hw:
+                            mask = cv2.resize(
+                                mask.astype(np.uint8),
+                                (target_hw[1], target_hw[0]),
+                                interpolation=cv2.INTER_NEAREST,
+                            ).astype(bool)
+                        results.append((mask, float(iou_out[i, 0])))
+            return results
+
         if not self._supports_prompt_batching or self._batch_decode_runtime_failed:
             if not self._batch_unsupported_logged:
                 debug(
@@ -893,12 +1048,17 @@ class OnnxSamPredictor:
                 )
                 self._batch_unsupported_logged = True
             return [
-                self.decode_box(image_embeddings, interm_embeddings, box_xyxy, resized_hw, original_hw)
+                self.decode_box(
+                    image_embeddings,
+                    interm_embeddings,
+                    box_xyxy,
+                    resized_hw,
+                    original_hw,
+                    compact_masks=compact_masks,
+                )
                 for box_xyxy in boxes_xyxy
             ]
 
-        orig_h, orig_w = original_hw
-        resized_h, resized_w = resized_hw
         batch = len(boxes_xyxy)
 
         box_pts = np.zeros((batch, 2, 2), dtype=np.float32)
@@ -925,6 +1085,12 @@ class OnnxSamPredictor:
         results: list[tuple[np.ndarray, float]] = []
         for i in range(batch):
             mask = masks_out[i, 0] > 0.0
+            if compact_masks and mask.shape[:2] != target_hw:
+                mask = cv2.resize(
+                    mask.astype(np.uint8),
+                    (target_hw[1], target_hw[0]),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
             iou = float(iou_out[i, 0])
             results.append((mask, iou))
         return results
@@ -963,6 +1129,7 @@ class DetectorSAMHQWrapper:
             user_gpu_enabled=self.use_gpu,
             cfg=resilience_cfg or ResilienceConfig(),
             status_cb=status_cb,
+            detector_name=self.detector_name,
         )
         self._coord.register_recreate_callback(self.recreate_sessions)
 
@@ -1084,6 +1251,7 @@ class DetectorSAMHQWrapper:
         threshold: float = 0.75,
         mask_threshold: float = 0.5,
         detector_input: Any = None,
+        compact_masks: bool = False,
     ):
         """Run MegaDetector + SAM-HQ with provider-resilience retry.
 
@@ -1106,6 +1274,7 @@ class DetectorSAMHQWrapper:
                     threshold=threshold,
                     mask_threshold=mask_threshold,
                     detector_input=detector_input,
+                    compact_masks=compact_masks,
                 )
                 self._coord.on_run_success()
                 return result
@@ -1134,6 +1303,7 @@ class DetectorSAMHQWrapper:
         wildlife_enabled: bool = True,
         threshold: float = 0.75,
         mask_threshold: float = 0.5,
+        compact_masks: bool = False,
     ):
         """Run Stage B (SAM-HQ segmentation) for pre-detected animal boxes with
         the same provider-resilience retry policy as ``get_prediction``."""
@@ -1149,6 +1319,7 @@ class DetectorSAMHQWrapper:
                     image_data,
                     animal_dets,
                     prepared_sam_input=prepared_sam_input if attempt == 0 else None,
+                    compact_masks=compact_masks,
                 )
                 self._coord.on_run_success()
                 return result
@@ -1235,6 +1406,7 @@ class DetectorSAMHQWrapper:
         animal_dets: list[dict[str, Any]],
         *,
         prepared_sam_input: Optional[tuple] = None,
+        compact_masks: bool = False,
     ):
         """Stage B: run SAM-HQ encoder + decoder + overlap filter on animal proposals."""
         self._ensure_sam()
@@ -1266,13 +1438,33 @@ class DetectorSAMHQWrapper:
         # (ResilientOnnxSession.run), and anything else reaches the pipeline's per-image error
         # handling (an Error row, re-analysed later). Dropping a box here would save the frame as
         # "Unknown" with no detections and no error.
-        sam_results = self.predictor.decode_boxes(
-            image_embeddings,
-            interm_embeddings,
-            [c["prompt_box"] for c in candidates],
-            resized_hw,
-            original_hw,
-        )
+        prompt_boxes = [c["prompt_box"] for c in candidates]
+        if compact_masks:
+            try:
+                sam_results = self.predictor.decode_boxes(
+                    image_embeddings,
+                    interm_embeddings,
+                    prompt_boxes,
+                    resized_hw,
+                    original_hw,
+                    compact_masks=True,
+                )
+            except TypeError:
+                sam_results = self.predictor.decode_boxes(
+                    image_embeddings,
+                    interm_embeddings,
+                    prompt_boxes,
+                    resized_hw,
+                    original_hw,
+                )
+        else:
+            sam_results = self.predictor.decode_boxes(
+                image_embeddings,
+                interm_embeddings,
+                prompt_boxes,
+                resized_hw,
+                original_hw,
+            )
 
         rows = [
             (sam_out[0], c) for c, sam_out in zip(candidates, sam_results) if sam_out[0] is not None
@@ -1310,6 +1502,7 @@ class DetectorSAMHQWrapper:
         threshold: float = 0.75,
         mask_threshold: float = 0.5,
         detector_input: Any = None,
+        compact_masks: bool = False,
     ):
         """Body of ``get_prediction``. Single attempt, no retry."""
         _ = mask_threshold  # SAM-HQ ignores the old Mask R-CNN pixel threshold; UI keeps the knob.
@@ -1326,14 +1519,14 @@ class DetectorSAMHQWrapper:
         )
         if not animal_dets or self.predictor is None:
             return [], [], [], []
-        return self.segment_animals(image_data, animal_dets)
+        return self.segment_animals(image_data, animal_dets, compact_masks=compact_masks)
 
     # --- Geometry helpers for square crops and species bbox ---
 
     @staticmethod
-    def _fsolve(func, xmin, xmax):
+    def _fsolve(func, xmin, xmax, tol=10):
         x_min, x_max = xmin, xmax
-        while x_max - x_min > 10:
+        while x_max - x_min > tol:
             x_mid = (x_min + x_max) / 2
             if func(x_mid) < 0:
                 x_min = x_mid
@@ -1341,27 +1534,49 @@ class DetectorSAMHQWrapper:
                 x_max = x_mid
         return (x_min + x_max) / 2
 
-    def _get_bounding_box(self, mask):
+    def _get_bounding_box(self, mask, orig_hw=None):
         # Compute marginal sums once using OpenCV SIMD reduce (much faster than
         # NumPy boolean reductions on 24–45 MP masks) and use cv2.countNonZero
         # inside the bisection closure for exact integer counts.
         mask_u8 = np.ascontiguousarray(mask, dtype=np.uint8)
+        mh, mw = mask_u8.shape[:2]
+        oh, ow = (int(orig_hw[0]), int(orig_hw[1])) if orig_hw is not None else (mh, mw)
+        compact = (oh, ow) != (mh, mw)
+
         cols_sum = cv2.reduce(mask_u8, 0, cv2.REDUCE_SUM, dtype=cv2.CV_32S)[0].astype(np.int64)
         rows_sum = cv2.reduce(mask_u8, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S)[:, 0].astype(np.int64)
         mask_sum = int(cols_sum.sum())
         if mask_sum == 0:
-            h, w = mask.shape[:2]
-            return 0, w, 0, h
-        cx = int(np.dot(cols_sum.astype(np.float64), np.arange(mask.shape[1], dtype=np.float64)) / mask_sum)
-        cy = int(np.dot(rows_sum.astype(np.float64), np.arange(mask.shape[0], dtype=np.float64)) / mask_sum)
-        center = (cx, cy)
+            return 0, ow, 0, oh
 
-        def fraction_inside(center_of_mass, S):
-            x_min2 = max(0, int(center_of_mass[0] - S / 2))
-            x_max2 = min(mask.shape[1], int(center_of_mass[0] + S / 2))
-            y_min2 = max(0, int(center_of_mass[1] - S / 2))
-            y_max2 = min(mask.shape[0], int(center_of_mass[1] + S / 2))
-            return int(cv2.countNonZero(mask_u8[y_min2:y_max2, x_min2:x_max2])) / mask_sum
+        if not compact:
+            cx = int(np.dot(cols_sum.astype(np.float64), np.arange(mw, dtype=np.float64)) / mask_sum)
+            cy = int(np.dot(rows_sum.astype(np.float64), np.arange(mh, dtype=np.float64)) / mask_sum)
+            center = (cx, cy)
+
+            def fraction_inside(center_of_mass, S):
+                x_min2 = max(0, int(center_of_mass[0] - S / 2))
+                x_max2 = min(mw, int(center_of_mass[0] + S / 2))
+                y_min2 = max(0, int(center_of_mass[1] - S / 2))
+                y_max2 = min(mh, int(center_of_mass[1] + S / 2))
+                return int(cv2.countNonZero(mask_u8[y_min2:y_max2, x_min2:x_max2])) / mask_sum
+        else:
+            sx = float(ow) / float(mw)
+            sy = float(oh) / float(mh)
+            cx_m = float(np.dot(cols_sum.astype(np.float64), np.arange(mw, dtype=np.float64))) / mask_sum
+            cy_m = float(np.dot(rows_sum.astype(np.float64), np.arange(mh, dtype=np.float64))) / mask_sum
+            cx = max(0, min(ow - 1, int(round((cx_m + 0.5) * sx - 0.5))))
+            cy = max(0, min(oh - 1, int(round((cy_m + 0.5) * sy - 0.5))))
+            center = (cx, cy)
+
+            def fraction_inside(center_of_mass, S):
+                x_min2 = max(0, int(round((center_of_mass[0] - S / 2.0) / sx)))
+                x_max2 = min(mw, int(round((center_of_mass[0] + S / 2.0) / sx)))
+                y_min2 = max(0, int(round((center_of_mass[1] - S / 2.0) / sy)))
+                y_max2 = min(mh, int(round((center_of_mass[1] + S / 2.0) / sy)))
+                if x_max2 <= x_min2 or y_max2 <= y_min2:
+                    return 0.0
+                return int(cv2.countNonZero(mask_u8[y_min2:y_max2, x_min2:x_max2])) / mask_sum
 
         S = self._fsolve(lambda S: fraction_inside(center, S) - 0.8, 10, 3000)
         S = int(S * 1 / 0.5)
@@ -1370,9 +1585,9 @@ class DetectorSAMHQWrapper:
         y_min = int(center[1] - S / 2)
         y_max = int(center[1] + S / 2)
         x_min = max(0, x_min)
-        x_max = min(mask.shape[1], x_max)
+        x_max = min(ow, x_max)
         y_min = max(0, y_min)
-        y_max = min(mask.shape[0], y_max)
+        y_max = min(oh, y_max)
         slx = x_max - x_min
         sly = y_max - y_min
         if slx > sly:
@@ -1388,22 +1603,43 @@ class DetectorSAMHQWrapper:
         return x_min, x_max, y_min, y_max
 
     def get_square_crop(self, mask, img, resize=True, bbox=None):
+        img_h, img_w = img.shape[:2]
         if bbox is None:
-            bbox = self.get_square_crop_box(mask)
+            if mask.shape[:2] != (img_h, img_w):
+                bbox = self.get_square_crop_box(mask, orig_hw=(img_h, img_w))
+            else:
+                bbox = self.get_square_crop_box(mask)
         x_min = bbox["x_min"]
         x_max = bbox["x_max"]
         y_min = bbox["y_min"]
         y_max = bbox["y_max"]
         crop = img[y_min:y_max, x_min:x_max]
-        mask_crop = mask[y_min:y_max, x_min:x_max]
+        mh, mw = mask.shape[:2]
+        if (mh, mw) == (img_h, img_w):
+            mask_crop = mask[y_min:y_max, x_min:x_max]
+        else:
+            my0 = max(0, min(mh - 1, int(round(y_min * mh / img_h))))
+            my1 = max(my0 + 1, min(mh, int(round(y_max * mh / img_h))))
+            mx0 = max(0, min(mw - 1, int(round(x_min * mw / img_w))))
+            mx1 = max(mx0 + 1, min(mw, int(round(x_max * mw / img_w))))
+            mask_crop = mask[my0:my1, mx0:mx1]
         if resize:
             crop = cv2.resize(crop, (1024, 1024))
             mask_crop = cv2.resize(mask_crop.astype(np.uint8), (1024, 1024))
+        elif (mh, mw) != (img_h, img_w) and mask_crop.shape[:2] != crop.shape[:2]:
+            mask_crop = cv2.resize(
+                mask_crop.astype(np.uint8),
+                (crop.shape[1], crop.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(mask.dtype)
         return crop, mask_crop
 
-    def get_square_crop_box(self, mask):
-        x_min, x_max, y_min, y_max = self._get_bounding_box(mask)
-        h, w = mask.shape[:2]
+    def get_square_crop_box(self, mask, orig_hw=None):
+        h, w = (int(orig_hw[0]), int(orig_hw[1])) if orig_hw is not None else mask.shape[:2]
+        if orig_hw is not None and (h, w) != mask.shape[:2]:
+            x_min, x_max, y_min, y_max = self._get_bounding_box(mask, orig_hw=(h, w))
+        else:
+            x_min, x_max, y_min, y_max = self._get_bounding_box(mask)
         x_min = max(0, min(int(x_min), max(0, w - 1)))
         y_min = max(0, min(int(y_min), max(0, h - 1)))
         x_max = max(x_min + 1, min(int(x_max), w))

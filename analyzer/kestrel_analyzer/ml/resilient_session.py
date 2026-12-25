@@ -166,7 +166,18 @@ class ResilientOnnxSession:
             return False
         try:
             from . import coreml_backend
-            sess = coreml_backend.try_build_session(self._path, kind=self._kind)
+            cu_override = None
+            # With mdv1000-cedar (~8 ms ANE), the ANE has ample headroom so BioCLIP 2
+            # runs faster on ANE (30 ms) than Metal GPU (38 ms) without contending with
+            # Stage A; with mdv5a (~69 ms ANE), keep BioCLIP 2 on Metal GPU (default).
+            if (
+                self._kind == "bird_species"
+                and str(getattr(self._coord, "detector_name", "") or "") == "mdv1000-cedar"
+            ):
+                cu_override = "CPU_AND_NE"
+            sess = coreml_backend.try_build_session(
+                self._path, kind=self._kind, compute_unit_override=cu_override
+            )
             if sess is None:
                 return False
             self._session = sess
@@ -284,6 +295,11 @@ class ResilientOnnxSession:
         except Exception:
             return False
         return True
+
+    @property
+    def supported_batch_sizes(self) -> tuple[int, ...]:
+        """Static batch sizes supported by the active backend (``(1,)`` by default)."""
+        return tuple(getattr(self._session, "supported_batch_sizes", (1,)))
 
     def get_providers(self) -> list[str]:
         return list(self._session.get_providers())

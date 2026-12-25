@@ -142,3 +142,151 @@ def test_package_fingerprint_changes_with_weights(tmp_path):
     (weights / "weight.bin").write_bytes(b"\x00" * 32)
     fp3 = coreml_backend._package_fingerprint(pkg)
     assert fp3 != fp1
+
+
+def test_find_mlpackage_prefers_mlmodelc_over_mlpackage_in_same_dir(tmp_path, monkeypatch):
+    cm_dir = tmp_path / "coreml"
+    cm_dir.mkdir()
+    (cm_dir / "bioclip2.mlpackage").mkdir()
+    (cm_dir / "bioclip2.mlmodelc").mkdir()
+    monkeypatch.setenv("KESTREL_COREML_DIR", str(cm_dir))
+
+    found = coreml_backend.find_mlpackage(tmp_path / "bioclip2_image_int8.onnx", "bird_species")
+    assert found == cm_dir / "bioclip2.mlmodelc"
+
+
+def test_compute_unit_override_precedence(monkeypatch):
+    monkeypatch.delenv("KESTREL_COREML_CU_BIRD_SPECIES", raising=False)
+    # Default for bird_species is CPU_AND_GPU
+    assert coreml_backend._resolve_compute_unit("bird_species") == (1, "CPU_AND_GPU")
+    # Explicit arg override wins over default
+    assert coreml_backend._resolve_compute_unit("bird_species", compute_unit_override="CPU_AND_NE") == (
+        3,
+        "CPU_AND_NE",
+    )
+    # Explicit env override wins over arg override
+    monkeypatch.setenv("KESTREL_COREML_CU_BIRD_SPECIES", "CPU_ONLY")
+    assert coreml_backend._resolve_compute_unit("bird_species", compute_unit_override="CPU_AND_NE") == (
+        0,
+        "CPU_ONLY",
+    )
+
+
+def test_parse_mil_functions_and_detect_batch_functions_multifunction(tmp_path):
+    mil = tmp_path / "model.mil"
+    mil.write_text(
+        """program(1.3)
+{
+    func b1<ios18>(tensor<fp32, [1, 3, 224, 224]> image) {
+        tensor<fp16, [1, 768]> emb = identity(x = image);
+    } -> (emb);
+    func b2<ios18>(tensor<fp32, [2, 3, 224, 224]> image) {
+        tensor<fp16, [2, 768]> emb = identity(x = image);
+    } -> (emb);
+    func b4<ios18>(tensor<fp32, [4, 3, 224, 224]> image) {
+        tensor<fp16, [4, 768]> emb = identity(x = image);
+    } -> (emb);
+}
+""",
+        encoding="utf-8",
+    )
+    funcs = coreml_backend._parse_mil_functions(tmp_path)
+    assert set(funcs.keys()) == {"b1", "b2", "b4"}
+    assert funcs["b1"] == (["image"], ["emb"])
+    assert funcs["b4"] == (["image"], ["emb"])
+    assert coreml_backend._detect_batch_functions(funcs) == {1: "b1", 2: "b2", 4: "b4"}
+    # Primary IO order falls back to b1 when there is no "main"
+    assert coreml_backend._parse_mil_io_order(tmp_path) == (["image"], ["emb"])
+
+
+def test_coreml_session_precompiled_failure_falls_back_to_sibling_mlpackage(tmp_path, monkeypatch):
+    bad_modelc = tmp_path / "demo.mlmodelc"
+    bad_modelc.mkdir()
+    good_pkg = tmp_path / "demo.mlpackage"
+    good_pkg.mkdir()
+    compiled_from_pkg = tmp_path / "recompiled.mlmodelc"
+    compiled_from_pkg.mkdir()
+
+    fake_bridge = object()
+    monkeypatch.setattr(coreml_backend, "_get_bridge", lambda: fake_bridge)
+
+    compile_calls = []
+
+    def fake_compile(_bridge, p):
+        compile_calls.append(p)
+        if p == bad_modelc:
+            return bad_modelc, False
+        return compiled_from_pkg, False
+
+    init_calls = []
+
+    def fake_init_from_compiled(self, cdir):
+        init_calls.append(cdir)
+        if cdir == bad_modelc:
+            raise RuntimeError("incompatible macOS precompiled mlmodelc")
+        self._model_ptr = 1001
+        self._inputs = []
+        self._outputs = []
+        self._output_names = []
+        self._batched_input_name = None
+
+    monkeypatch.setattr(coreml_backend, "_compile_or_get_cached", fake_compile)
+    monkeypatch.setattr(coreml_backend.CoreMLSession, "_init_from_compiled", fake_init_from_compiled)
+    monkeypatch.setattr(coreml_backend.CoreMLSession, "close", lambda self: None)
+
+    sess = coreml_backend.CoreMLSession(bad_modelc, kind="bird_species")
+    assert compile_calls == [bad_modelc.resolve(), good_pkg.resolve()]
+    assert init_calls == [bad_modelc.resolve(), compiled_from_pkg]
+    assert sess.mlpackage_path == good_pkg.resolve()
+    assert sess._compiled_dir == compiled_from_pkg
+
+
+def test_coreml_session_lazy_batch_model_load_and_close_releases_all(tmp_path, monkeypatch):
+    loaded_funcs = []
+    released_ptrs = []
+
+    class _FakeBridge:
+        def pool_push(self):
+            return 1
+
+        def pool_drain(self, _p):
+            pass
+
+        def send(self, obj, sel, *_args):
+            if sel == "release":
+                released_ptrs.append(obj)
+            return 0
+
+    sess = coreml_backend.CoreMLSession.__new__(coreml_backend.CoreMLSession)
+    sess._bridge = _FakeBridge()
+    sess._compiled_dir = tmp_path
+    sess.mlpackage_path = tmp_path
+    sess.kind = "bird_species"
+    sess._cu_name = "CPU_AND_GPU"
+    sess._cu_enum = 1
+    sess._model_ptr = 101
+    sess._batch_funcs = {1: "b1", 2: "b2", 4: "b4"}
+    sess._batch_model_ptrs = {1: 101}
+    sess._temp_compiled_dir = None
+
+    next_ptr = [200]
+
+    def fake_load(_cdir, function_name=None):
+        loaded_funcs.append(function_name)
+        next_ptr[0] += 1
+        return next_ptr[0]
+
+    monkeypatch.setattr(sess, "_load_mlmodel_ptr", fake_load)
+
+    assert sess.supported_batch_sizes == (1, 2, 4)
+    assert sess._get_model_ptr_for_batch(1) == 101
+    p2 = sess._get_model_ptr_for_batch(2)
+    assert p2 == sess._get_model_ptr_for_batch(2)  # cached
+    p4 = sess._get_model_ptr_for_batch(4)
+    assert loaded_funcs == ["b2", "b4"]
+    assert p2 != p4 and p2 != 101
+
+    sess.close()
+    assert set(released_ptrs) == {101, p2, p4}
+    assert sess._model_ptr == 0
+    assert sess._batch_model_ptrs == {}

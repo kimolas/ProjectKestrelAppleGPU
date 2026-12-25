@@ -35,6 +35,7 @@ bird iff the summed bird probability beats the summed wildlife probability.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -244,14 +245,60 @@ class BioClipSpeciesClassifier:
             raise RuntimeError("image tower not loaded (text-only classifier)")
         if isinstance(images, np.ndarray) and images.ndim == 3:
             images = [images]
-        # One crop per run, deliberately. The tower is dynamically quantised:
-        # DynamicQuantizeLinear picks one scale per tensor over the WHOLE batch,
-        # so batching would make a crop's embedding (and its species) depend
-        # on which other birds share the frame.
-        emb = np.concatenate([
-            self.session.run(None, {self._input_name: preprocess(im)[None]})[0]
-            for im in images
-        ]).astype(np.float32)
+        n = len(images)
+        if n == 0:
+            return np.zeros((0, int(self.text_emb.shape[1])), dtype=np.float32)
+
+        # Static FP16 CoreML Metal GPU multifunction batching (b1/b2/b4):
+        # Unlike dynamically-quantised int8 ONNX (where DynamicQuantizeLinear
+        # couples batch items via one shared activation scale), FP16 CoreML
+        # treats every crop independently (cos=0.999997 vs B=1) and saves
+        # ~10-15% on multi-bird GPU frames. Each additional multifunction handle
+        # maps ~600 MB of Metal buffers, so keep 8 GB Macs on B=1 (override via
+        # KESTREL_BIOCLIP_BATCH=0/1). On ANE (where B=1 is already fastest)
+        # and on CPU int8 ONNX, always run one crop per call.
+        supported = tuple(getattr(self.session, "supported_batch_sizes", (1,)))
+        get_provs = getattr(self.session, "get_providers", None)
+        provs = list(get_provs()) if callable(get_provs) else list(self.providers_used or [])
+        batch_env = os.environ.get("KESTREL_BIOCLIP_BATCH", "").strip().lower()
+        if batch_env in {"0", "false", "no", "off"}:
+            ram_ok = False
+        elif batch_env in {"1", "true", "yes", "on"}:
+            ram_ok = True
+        else:
+            try:
+                ram_gb = (
+                    os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                ) / (1024.0 ** 3)
+            except Exception:
+                ram_gb = 16.0
+            ram_ok = ram_gb >= 14.0
+        use_batch = (
+            n > 1
+            and ram_ok
+            and len(supported) > 1
+            and any("CPU_AND_GPU" in str(p) for p in provs)
+        )
+        if use_batch:
+            prepped = np.stack([preprocess(im) for im in images], axis=0)
+            desc_sizes = sorted((b for b in supported if b >= 1), reverse=True)
+            chunks = []
+            idx = 0
+            while idx < n:
+                rem = n - idx
+                bsz = next((b for b in desc_sizes if b <= rem), 1)
+                chunks.append(
+                    self.session.run(None, {self._input_name: prepped[idx : idx + bsz]})[0]
+                )
+                idx += bsz
+            emb = np.concatenate(chunks, axis=0).astype(np.float32)
+        else:
+            # One crop per run for int8 ONNX (avoids DynamicQuantizeLinear batch
+            # coupling) and ANE (where B=1 is already optimal).
+            emb = np.concatenate([
+                self.session.run(None, {self._input_name: preprocess(im)[None]})[0]
+                for im in images
+            ]).astype(np.float32)
         emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
         return emb
 

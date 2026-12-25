@@ -2,21 +2,27 @@
 
 Replaces ONNX Runtime's fragmented ``CoreMLExecutionProvider`` (which splits
 SAM-HQ into ~80 partitions and cannot run BioCLIP 2's int8/wdq16 graphs) with
-single-partition FP16 CoreML ``.mlpackage`` models executed directly on the
-Apple Neural Engine (ANE) and Metal GPU via macOS's native ``CoreML.framework``.
+single-partition FP16 CoreML ``.mlpackage`` / pre-compiled ``.mlmodelc`` models
+executed directly on the Apple Neural Engine (ANE) and Metal GPU via macOS's
+native ``CoreML.framework``.
 
 Calling ``CoreML.framework`` directly through ``ctypes`` (instead of going
-through ``coremltools``'s pybind11 proxy) has three major advantages:
+through ``coremltools``'s pybind11 proxy) has four major advantages:
 
 1. **Releases the Python GIL during inference.** ``coremltools``'s
    ``libcoremlpython`` holds the GIL for the entire ``predict()`` call (~70 ms),
    stalling parallel RAW decode threads and preventing concurrent ANE + GPU
    execution. ``ctypes`` releases the GIL around every native call, unlocking
    true ~2x simultaneous ANE + Metal GPU + multi-core CPU overlap.
-2. **Caches compiled ``.mlmodelc`` bundles** under
-   ``~/Library/Caches/ProjectKestrel/coreml_compiled`` so repeat launches skip
-   model compilation and never leak temporary ``.mlmodelc`` directories.
-3. **Zero runtime dependency on ``coremltools`` / ``sympy`` / ``networkx``** on
+2. **Supports CoreML 15 multifunction weight-shared batching** (``b1`` / ``b2`` /
+   ``b4`` via ``MLModelConfiguration.setFunctionName:``) so multi-bird frames
+   run batched static Metal GPU kernels with zero weight duplication and zero
+   ``B=1`` latency regression.
+3. **Instant cold-start via pre-compiled ``.mlmodelc`` bundles** (with automatic
+   fallback to compiling a sibling ``.mlpackage`` into
+   ``~/Library/Caches/ProjectKestrel/coreml_compiled`` if a pre-compiled bundle
+   is rejected across a future macOS upgrade).
+4. **Zero runtime dependency on ``coremltools`` / ``sympy`` / ``networkx``** on
    Apple Silicon (``coremltools`` is only required offline for model conversion).
 
 Exposes the exact subset of ``onnxruntime.InferenceSession`` used by
@@ -24,10 +30,11 @@ Exposes the exact subset of ``onnxruntime.InferenceSession`` used by
   - ``run(output_names, input_feed, run_options=None)``
   - ``get_inputs()`` / ``get_outputs()``
   - ``get_providers()``
+  - ``supported_batch_sizes`` (tuple of static batch sizes, e.g. ``(1, 2, 4)``)
 
 Environment controls:
   - ``KESTREL_COREML_NATIVE=0``       disable native CoreML completely
-  - ``KESTREL_COREML_DIR=/path``      override ``.mlpackage`` search directory
+  - ``KESTREL_COREML_DIR=/path``      override ``.mlpackage``/``.mlmodelc`` dir
   - ``KESTREL_COREML_CACHE_DIR=/dir`` override compiled ``.mlmodelc`` cache dir
   - ``KESTREL_COREML_SIGLIP=1``       opt SigLIP 2 into CoreML FP16 (default CPU int8)
   - ``KESTREL_COREML_CU_<KIND>=...``  override ComputeUnit (``CPU_AND_NE``,
@@ -55,9 +62,9 @@ import numpy as np
 # Empirically measured optimal ComputeUnit per model kind on Apple Silicon (M4 Pro)
 # for 2-stage concurrent pipelining:
 # - Stage A ("detector": mdv5a / mdv1000-cedar) owns the Apple Neural Engine (CPU_AND_NE).
-# - Stage B ("sam_enc", "bird_species", "quality_v5") runs on the Metal GPU (CPU_AND_GPU),
-#   completely disjoint from ANE so Stage A (N+1) and Stage B (N) overlap 100% in hardware
-#   (measured 77.4 ms/img pipelined vs 99.0 ms with bioclip2 on ANE and 133.1 ms sequential).
+# - Stage B ("sam_enc", "sam_dec", "bird_species", "quality_v5") runs on the Metal GPU
+#   (CPU_AND_GPU) when mdv5a occupies ANE; when mdv1000-cedar (~8 ms ANE) is selected,
+#   ResilientOnnxSession overrides bird_species to CPU_AND_NE (30 ms vs 38 ms GPU).
 # - Optional SigLIP 2 ("siglip_image", opt-in via KESTREL_COREML_SIGLIP=1) uses ANE (4 ms).
 PREFERRED_COMPUTE_UNIT: Dict[str, str] = {
     "detector": "CPU_AND_NE",
@@ -93,8 +100,8 @@ _ML_DTYPE_TO_NUMPY: Dict[int, Any] = {
     _ML_DTYPE_INT32: np.int32,
 }
 
-# Friendly alias stems so a single .mlpackage name works regardless of whether
-# the ONNX path is *_int8.onnx, *_wdq16.onnx, or the full filename stem.
+# Friendly alias stems so a single .mlpackage / .mlmodelc name works regardless of
+# whether the ONNX path is *_int8.onnx, *_wdq16.onnx, or the full filename stem.
 _STEM_ALIASES: Dict[str, Sequence[str]] = {
     "bioclip2_image_int8": ("bioclip2", "bioclip2_image_int8"),
     "bioclip2_image_wdq16": ("bioclip2", "bioclip2_image_wdq16"),
@@ -103,6 +110,12 @@ _STEM_ALIASES: Dict[str, Sequence[str]] = {
     "sam_hq_vit_tiny_encoder": ("sam_enc", "sam_hq_vit_tiny_encoder"),
     "sam_hq_vit_tiny_decoder": ("sam_dec", "sam_hq_vit_tiny_decoder"),
     "model": ("quality_v5", "model"),
+}
+
+# Input tensor whose dim 0 carries the prompt/crop batch dimension for multifunction models.
+_BATCHED_INPUT_HINTS: Dict[str, str] = {
+    "sam_dec": "point_coords",
+    "bird_species": "image",
 }
 
 
@@ -350,7 +363,11 @@ def is_available() -> bool:
 
 
 def find_mlpackage(onnx_path: Path | str, kind: str = "") -> Optional[Path]:
-    """Locate a pre-converted ``.mlpackage`` (or ``.mlmodelc``) matching ``onnx_path`` / ``kind``."""
+    """Locate a pre-compiled ``.mlmodelc`` or ``.mlpackage`` matching ``onnx_path`` / ``kind``.
+
+    Prefers ``.mlmodelc`` over ``.mlpackage`` when both exist in the same
+    directory so pre-compiled bundles skip compilation on first launch.
+    """
     p = Path(onnx_path)
     stem = p.stem
     candidate_stems = list(_STEM_ALIASES.get(stem, (stem,)))
@@ -363,7 +380,7 @@ def find_mlpackage(onnx_path: Path | str, kind: str = "") -> Optional[Path]:
         search_dirs.append(Path(env_dir))
     # 1. Sibling of the .onnx file
     search_dirs.append(p.parent)
-    # 2. <models_root>/coreml/ (e.g. models/speciesnet/mdv5a.onnx -> models/coreml/mdv5a.mlpackage)
+    # 2. <models_root>/coreml/ (e.g. models/speciesnet/mdv5a.onnx -> models/coreml/mdv5a.mlmodelc)
     search_dirs.append(p.parent.parent / "coreml")
     # 3. Repo/app models/coreml/ fallback
     try:
@@ -380,16 +397,25 @@ def find_mlpackage(onnx_path: Path | str, kind: str = "") -> Optional[Path]:
         if not d.is_dir():
             continue
         for s in candidate_stems:
-            for ext in (".mlpackage", ".mlmodelc"):
+            for ext in (".mlmodelc", ".mlpackage"):
                 cand = d / f"{s}{ext}"
                 if cand.is_dir():
                     return cand
     return None
 
 
-def _resolve_compute_unit(kind: str) -> Tuple[int, str]:
-    override = os.environ.get(f"KESTREL_COREML_CU_{kind.upper()}", "").strip().upper()
-    name = override or PREFERRED_COMPUTE_UNIT.get(kind, "ALL")
+def _resolve_compute_unit(
+    kind: str,
+    compute_unit_override: Optional[str] = None,
+) -> Tuple[int, str]:
+    """Resolve ``(MLComputeUnits enum, name)``.
+
+    Precedence: explicit ``KESTREL_COREML_CU_<KIND>`` env var >
+    ``compute_unit_override`` > ``PREFERRED_COMPUTE_UNIT[kind]`` > ``"ALL"``.
+    """
+    env_override = os.environ.get(f"KESTREL_COREML_CU_{kind.upper()}", "").strip().upper()
+    arg_override = str(compute_unit_override or "").strip().upper()
+    name = env_override or arg_override or PREFERRED_COMPUTE_UNIT.get(kind, "ALL")
     if name not in _COMPUTE_UNIT_ENUM:
         name = "ALL"
     return _COMPUTE_UNIT_ENUM[name], name
@@ -477,35 +503,65 @@ def _compile_or_get_cached(bridge: _ObjCBridge, mlpkg: Path) -> Tuple[Path, bool
             return temp_compiled, True
 
 
-def _parse_mil_io_order(compiled_dir: Path) -> Tuple[List[str], List[str]]:
-    """Extract canonical (input_names, output_names) order from ``model.mil`` if present."""
+def _parse_mil_functions(compiled_dir: Path) -> Dict[str, Tuple[List[str], List[str]]]:
+    """Parse canonical ``(input_names, output_names)`` per MIL function in ``model.mil``."""
     mil_path = compiled_dir / "model.mil"
     if not mil_path.is_file():
-        return [], []
+        return {}
     try:
         text = mil_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return [], []
+        return {}
 
-    in_names: List[str] = []
-    m_in = re.search(r"func\s+main<[^>]+>\s*\(([^)]*)\)", text)
-    if m_in:
-        # Each arg looks like: tensor<fp32, [1, 3, 683, 1024]> input_image
-        for part in m_in.group(1).split(","):
+    headers = list(re.finditer(r"func\s+([A-Za-z_][A-Za-z0-9_]*)<[^>]+>\s*\(([^)]*)\)", text))
+    if not headers:
+        return {}
+
+    funcs: Dict[str, Tuple[List[str], List[str]]] = {}
+    for idx, match in enumerate(headers):
+        fname = match.group(1)
+        args_blob = match.group(2)
+        in_names: List[str] = []
+        for part in args_blob.split(","):
             m_name = re.search(r">\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", part.strip())
             if m_name:
                 in_names.append(m_name.group(1))
 
-    out_names: List[str] = []
-    # Match the final return tuple of main: "} -> (var_6100, var_6105);"
-    matches = re.findall(r"\}\s*->\s*\(([^)]+)\)\s*;", text)
-    if matches:
-        for tok in matches[-1].split(","):
-            name = tok.strip()
-            if name:
-                out_names.append(name)
+        body_start = match.end()
+        body_end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
+        body = text[body_start:body_end]
+        ret_matches = re.findall(r"\}\s*->\s*\(([^)]+)\)\s*;", body)
+        out_names: List[str] = []
+        if ret_matches:
+            for tok in ret_matches[-1].split(","):
+                name = tok.strip()
+                if name:
+                    out_names.append(name)
+        funcs[fname] = (in_names, out_names)
+    return funcs
 
-    return in_names, out_names
+
+def _parse_mil_io_order(compiled_dir: Path) -> Tuple[List[str], List[str]]:
+    """Extract canonical (input_names, output_names) order for the primary MIL function."""
+    funcs = _parse_mil_functions(compiled_dir)
+    if not funcs:
+        return [], []
+    for preferred in ("main", "b1"):
+        if preferred in funcs:
+            return funcs[preferred]
+    return next(iter(funcs.values()))
+
+
+def _detect_batch_functions(funcs: Dict[str, Tuple[List[str], List[str]]]) -> Dict[int, str]:
+    """Map integer batch sizes to multifunction names like ``b1``, ``b2``, ``b4``."""
+    batch_funcs: Dict[int, str] = {}
+    for fname in funcs:
+        m = re.fullmatch(r"b(\d+)", fname)
+        if m:
+            b = int(m.group(1))
+            if b >= 1:
+                batch_funcs[b] = fname
+    return batch_funcs
 
 
 def _read_description_tensors(
@@ -542,10 +598,17 @@ class CoreMLSession:
 
     Releases the Python GIL during ``run()`` so parallel decode workers and other
     CoreML sessions on distinct compute units (e.g., ANE + Metal GPU) execute
-    concurrently in hardware.
+    concurrently in hardware. Supports weight-shared multifunction batch sizes
+    (``b1`` / ``b2`` / ``b4``) when present in the compiled bundle.
     """
 
-    def __init__(self, mlpackage_path: Path | str, kind: str = "") -> None:
+    def __init__(
+        self,
+        mlpackage_path: Path | str,
+        kind: str = "",
+        *,
+        compute_unit_override: Optional[str] = None,
+    ) -> None:
         bridge = _get_bridge()
         if bridge is None:
             raise RuntimeError(
@@ -554,11 +617,14 @@ class CoreMLSession:
         self._bridge = bridge
         self.mlpackage_path = Path(mlpackage_path).resolve()
         self.kind = kind
-        cu_enum, cu_name = _resolve_compute_unit(kind)
+        cu_enum, cu_name = _resolve_compute_unit(kind, compute_unit_override=compute_unit_override)
         self._cu_name = cu_name
         self._cu_enum = cu_enum
         self._run_lock = threading.Lock()
         self._model_ptr: int = 0
+        self._batch_model_ptrs: Dict[int, int] = {}
+        self._batch_funcs: Dict[int, str] = {}
+        self._mil_funcs: Dict[str, Tuple[List[str], List[str]]] = {}
         self._temp_compiled_dir: Optional[Path] = None
 
         compiled_dir, is_temp = _compile_or_get_cached(bridge, self.mlpackage_path)
@@ -566,12 +632,41 @@ class CoreMLSession:
             self._temp_compiled_dir = compiled_dir
         self._compiled_dir = compiled_dir
 
+        try:
+            self._init_from_compiled(compiled_dir)
+        except Exception as load_exc:
+            # If a pre-compiled .mlmodelc failed to load (e.g., after a major macOS
+            # upgrade), fall back automatically to compiling a sibling .mlpackage.
+            if self.mlpackage_path.suffix == ".mlmodelc":
+                sibling_pkg = self.mlpackage_path.with_suffix(".mlpackage")
+                if sibling_pkg.is_dir():
+                    try:
+                        from ..logging_utils import debug
+                        debug(
+                            f"[coreml_backend] precompiled {self.mlpackage_path.name} failed to load "
+                            f"({load_exc}); recompiling sibling {sibling_pkg.name}"
+                        )
+                    except Exception:
+                        pass
+                    self.mlpackage_path = sibling_pkg
+                    compiled_dir, is_temp = _compile_or_get_cached(bridge, sibling_pkg)
+                    if is_temp:
+                        self._temp_compiled_dir = compiled_dir
+                    self._compiled_dir = compiled_dir
+                    self._init_from_compiled(compiled_dir)
+                    return
+            raise
+
+    def _load_mlmodel_ptr(self, compiled_dir: Path, function_name: Optional[str] = None) -> int:
+        bridge = self._bridge
         pool = bridge.pool_push()
         cfg = 0
         try:
             err = ctypes.c_void_p(0)
             cfg = bridge.send(bridge.send(bridge.cls("MLModelConfiguration"), "alloc"), "init")
-            bridge.send(cfg, "setComputeUnits:", (ctypes.c_long,), None, cu_enum)
+            bridge.send(cfg, "setComputeUnits:", (ctypes.c_long,), None, self._cu_enum)
+            if function_name:
+                bridge.send(cfg, "setFunctionName:", (ctypes.c_void_p,), None, bridge.nsstr(function_name))
             url = bridge.nsurl_file(compiled_dir)
             model_ptr = bridge.send(
                 bridge.cls("MLModel"),
@@ -583,38 +678,94 @@ class CoreMLSession:
                 ctypes.byref(err),
             )
             if not model_ptr:
+                fn_label = f" (func={function_name})" if function_name else ""
                 raise RuntimeError(
-                    f"CoreML model load failed for {self.mlpackage_path.name}: {bridge.error_desc(err)}"
+                    f"CoreML model load failed for {self.mlpackage_path.name}{fn_label}: "
+                    f"{bridge.error_desc(err)}"
                 )
             # Retain model_ptr so it outlives the local NSAutoreleasePool.
             bridge.send(model_ptr, "retain")
-            self._model_ptr = int(model_ptr)
-
-            model_desc = bridge.send(self._model_ptr, "modelDescription")
-            in_dict = bridge.send(model_desc, "inputDescriptionsByName")
-            out_dict = bridge.send(model_desc, "outputDescriptionsByName")
-            mil_in, mil_out = _parse_mil_io_order(compiled_dir)
-            self._inputs = _read_description_tensors(bridge, in_dict, mil_in)
-            self._outputs = _read_description_tensors(bridge, out_dict, mil_out)
-            self._output_names = [o.name for o in self._outputs]
+            return int(model_ptr)
         finally:
             if cfg:
                 bridge.send(cfg, "release", (), None)
             bridge.pool_drain(pool)
 
-    def close(self) -> None:
-        ptr = getattr(self, "_model_ptr", 0)
+    def _init_from_compiled(self, compiled_dir: Path) -> None:
+        bridge = self._bridge
+        self._mil_funcs = _parse_mil_functions(compiled_dir)
+        self._batch_funcs = _detect_batch_functions(self._mil_funcs)
+        default_func = self._batch_funcs.get(1) if 1 in self._batch_funcs else None
+
+        model_ptr = self._load_mlmodel_ptr(compiled_dir, function_name=default_func)
+        self._model_ptr = model_ptr
+        if default_func is not None:
+            self._batch_model_ptrs[1] = model_ptr
+
+        pool = bridge.pool_push()
+        try:
+            model_desc = bridge.send(self._model_ptr, "modelDescription")
+            in_dict = bridge.send(model_desc, "inputDescriptionsByName")
+            out_dict = bridge.send(model_desc, "outputDescriptionsByName")
+            if default_func and default_func in self._mil_funcs:
+                mil_in, mil_out = self._mil_funcs[default_func]
+            else:
+                mil_in, mil_out = _parse_mil_io_order(compiled_dir)
+            self._inputs = _read_description_tensors(bridge, in_dict, mil_in)
+            self._outputs = _read_description_tensors(bridge, out_dict, mil_out)
+            self._output_names = [o.name for o in self._outputs]
+        finally:
+            bridge.pool_drain(pool)
+
+        hint = _BATCHED_INPUT_HINTS.get(self.kind)
+        input_names = [i.name for i in self._inputs]
+        if hint and hint in input_names:
+            self._batched_input_name: Optional[str] = hint
+        elif input_names:
+            self._batched_input_name = input_names[0]
+        else:
+            self._batched_input_name = None
+
+    @property
+    def supported_batch_sizes(self) -> Tuple[int, ...]:
+        """Static batch sizes compiled into this CoreML model (e.g. ``(1, 2, 4)``)."""
+        if self._batch_funcs:
+            return tuple(sorted(self._batch_funcs.keys()))
+        return (1,)
+
+    def _get_model_ptr_for_batch(self, batch_size: int) -> int:
+        if batch_size == 1 or batch_size not in self._batch_funcs:
+            return self._model_ptr
+        ptr = self._batch_model_ptrs.get(batch_size)
         if ptr:
+            return ptr
+        ptr = self._load_mlmodel_ptr(self._compiled_dir, function_name=self._batch_funcs[batch_size])
+        self._batch_model_ptrs[batch_size] = ptr
+        return ptr
+
+    def close(self) -> None:
+        bridge = getattr(self, "_bridge", None)
+        ptrs: List[int] = []
+        primary = getattr(self, "_model_ptr", 0)
+        if primary:
             self._model_ptr = 0
-            bridge = getattr(self, "_bridge", None)
-            if bridge is not None:
-                pool = bridge.pool_push()
-                try:
-                    bridge.send(ptr, "release", (), None)
-                except Exception:
-                    pass
-                finally:
-                    bridge.pool_drain(pool)
+            ptrs.append(primary)
+        batch_ptrs = getattr(self, "_batch_model_ptrs", None)
+        if batch_ptrs:
+            for p in list(batch_ptrs.values()):
+                if p and p not in ptrs:
+                    ptrs.append(p)
+            batch_ptrs.clear()
+        if ptrs and bridge is not None:
+            pool = bridge.pool_push()
+            try:
+                for p in ptrs:
+                    try:
+                        bridge.send(p, "release", (), None)
+                    except Exception:
+                        pass
+            finally:
+                bridge.pool_drain(pool)
         tmp = getattr(self, "_temp_compiled_dir", None)
         if tmp is not None:
             self._temp_compiled_dir = None
@@ -643,9 +794,20 @@ class CoreMLSession:
     ) -> List[np.ndarray]:
         del run_options  # CoreML.framework does not use ORT RunOptions.
         with self._run_lock:
-            model_ptr = self._model_ptr
-            if not model_ptr:
+            if not self._model_ptr:
                 raise RuntimeError(f"CoreML session ({self.kind}) has been closed")
+
+            # Dispatch to matching static multifunction batch (b1/b2/b4) when available.
+            batch_size = 1
+            b_in = self._batched_input_name
+            if b_in and b_in in input_feed and len(self._batch_funcs) > 1:
+                val = input_feed[b_in]
+                if hasattr(val, "shape") and len(val.shape) >= 1:
+                    b = int(val.shape[0])
+                    if b in self._batch_funcs:
+                        batch_size = b
+            model_ptr = self._get_model_ptr_for_batch(batch_size)
+
             bridge = self._bridge
             pool = bridge.pool_push()
             fp = 0
@@ -765,7 +927,12 @@ class CoreMLSession:
                 bridge.pool_drain(pool)
 
 
-def try_build_session(onnx_path: Path | str, kind: str = "") -> Optional[CoreMLSession]:
+def try_build_session(
+    onnx_path: Path | str,
+    kind: str = "",
+    *,
+    compute_unit_override: Optional[str] = None,
+) -> Optional[CoreMLSession]:
     """Return a ``CoreMLSession`` for ``(onnx_path, kind)`` if enabled and available, else ``None``."""
     if not is_available():
         return None
@@ -774,7 +941,7 @@ def try_build_session(onnx_path: Path | str, kind: str = "") -> Optional[CoreMLS
     mlpkg = find_mlpackage(onnx_path, kind=kind)
     if mlpkg is None:
         return None
-    return CoreMLSession(mlpkg, kind=kind)
+    return CoreMLSession(mlpkg, kind=kind, compute_unit_override=compute_unit_override)
 
 
 __all__ = [

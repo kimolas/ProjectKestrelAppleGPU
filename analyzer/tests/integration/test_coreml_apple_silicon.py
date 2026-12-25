@@ -84,10 +84,13 @@ class TestCoreMLNativeRuntime:
             ("quality_v5", Path(quality.MODEL_PATH)),
         ]
         rng = np.random.default_rng(123)
+        precompiled_used = 0
         for kind, onnx_path in specs:
             s = coreml_backend.try_build_session(onnx_path, kind=kind)
             assert s is not None, f"CoreML session missing for {kind}"
             assert s.get_providers()[0].startswith("CoreMLNative(")
+            if s.mlpackage_path.suffix == ".mlmodelc":
+                precompiled_used += 1
             feed = {
                 inp.name: rng.random(inp.shape, dtype=np.float32)
                 for inp in s.get_inputs()
@@ -101,9 +104,16 @@ class TestCoreMLNativeRuntime:
             with pytest.raises(RuntimeError, match="closed"):
                 s.run(None, feed)
 
-        # Verify cache populated with compiled .mlmodelc bundles
+        # Explicitly verify .mlpackage -> compiled cache compilation path as well
+        pkg_sess = coreml_backend.CoreMLSession(_COREML_DIR / "quality_v5.mlpackage", kind="quality_v5")
+        try:
+            assert pkg_sess.get_providers() == ["CoreMLNative(CPU_AND_GPU)"]
+        finally:
+            pkg_sess.close()
         cached = list(cache_dir.glob("*.mlmodelc"))
-        assert len(cached) == len(specs)
+        assert len(cached) >= 1
+        if all((_COREML_DIR / f"{n}.mlmodelc").is_dir() for n in ("mdv5a", "mdv1000-cedar", "sam_enc", "sam_dec", "bioclip2", "quality_v5")):
+            assert precompiled_used == len(specs)
 
     def test_coreml_session_releases_python_gil_during_inference(self):
         s = coreml_backend.try_build_session(DETECTOR_ONNX_PATHS["mdv5a"], kind="detector")
@@ -245,6 +255,137 @@ class TestCoreMLNativeRuntime:
             assert growth_mb < 150.0, f"Unexpected RSS growth during CoreML soak: {growth_mb:.1f} MB"
         finally:
             s_q.close()
+
+    def test_multifunction_sam_dec_and_bioclip2_batch_parity(self):
+        rng = np.random.default_rng(42)
+
+        # 1. BioCLIP 2 multifunction b1 / b2 / b4 on Metal GPU
+        s_bio = coreml_backend.try_build_session(
+            Path(BIOCLIP_IMAGE_MODEL_PATH), kind="bird_species", compute_unit_override="CPU_AND_GPU"
+        )
+        assert s_bio is not None
+        try:
+            assert s_bio.supported_batch_sizes == (1, 2, 4)
+            x4 = rng.standard_normal((4, 3, 224, 224)).astype(np.float32)
+            singles = np.concatenate(
+                [s_bio.run(None, {"image": x4[i : i + 1]})[0] for i in range(4)], axis=0
+            )
+            singles /= np.maximum(np.linalg.norm(singles, axis=1, keepdims=True), 1e-12)
+
+            b2_a = s_bio.run(None, {"image": x4[0:2]})[0]
+            b2_b = s_bio.run(None, {"image": x4[2:4]})[0]
+            b2 = np.concatenate([b2_a, b2_b], axis=0)
+            b2 /= np.maximum(np.linalg.norm(b2, axis=1, keepdims=True), 1e-12)
+            cos_b2 = float(np.min(np.sum(singles * b2, axis=1)))
+            assert cos_b2 >= 0.9995, f"BioCLIP B=2 cosine {cos_b2:.6f} < 0.9995"
+
+            b4 = s_bio.run(None, {"image": x4})[0]
+            b4 /= np.maximum(np.linalg.norm(b4, axis=1, keepdims=True), 1e-12)
+            cos_b4 = float(np.min(np.sum(singles * b4, axis=1)))
+            assert cos_b4 >= 0.9995, f"BioCLIP B=4 cosine {cos_b4:.6f} < 0.9995"
+        finally:
+            s_bio.close()
+
+        # 2. SAM-HQ decoder multifunction b1 / b2 / b4 on Metal GPU
+        s_dec = coreml_backend.try_build_session(Path(SAM_DEC_ONNX_PATH), kind="sam_dec")
+        assert s_dec is not None
+        try:
+            assert s_dec.supported_batch_sizes == (1, 2, 4)
+            img_emb = rng.standard_normal((1, 256, 64, 64)).astype(np.float32) * 0.1
+            interm = rng.standard_normal((1, 1, 64, 64, 160)).astype(np.float32) * 0.1
+            pts4 = np.array(
+                [
+                    [[100, 100], [400, 350]],
+                    [[500, 150], [850, 450]],
+                    [[200, 300], [600, 620]],
+                    [[50, 50], [950, 650]],
+                ],
+                dtype=np.float32,
+            )
+            lbl4 = np.tile(np.array([[2.0, 3.0]], dtype=np.float32), (4, 1))
+
+            ref_ious, ref_lrs = [], []
+            for i in range(4):
+                iou_i, lr_i = s_dec.run(
+                    None,
+                    {
+                        "image_embeddings": img_emb,
+                        "interm_embeddings": interm,
+                        "point_coords": pts4[i : i + 1],
+                        "point_labels": lbl4[i : i + 1],
+                        "mask_input": np.zeros((1, 1, 256, 256), dtype=np.float32),
+                        "has_mask_input": np.zeros((1,), dtype=np.float32),
+                    },
+                )
+                ref_ious.append(float(iou_i[0, 0]))
+                ref_lrs.append(lr_i[0, 0])
+
+            iou4, lr4 = s_dec.run(
+                None,
+                {
+                    "image_embeddings": img_emb,
+                    "interm_embeddings": interm,
+                    "point_coords": pts4,
+                    "point_labels": lbl4,
+                    "mask_input": np.zeros((4, 1, 256, 256), dtype=np.float32),
+                    "has_mask_input": np.zeros((4,), dtype=np.float32),
+                },
+            )
+            for i in range(4):
+                assert abs(float(iou4[i, 0]) - ref_ious[i]) < 0.005
+                m_ref = ref_lrs[i] > 0.0
+                m_bat = lr4[i, 0] > 0.0
+                inter = int(np.logical_and(m_ref, m_bat).sum())
+                union = int(np.logical_or(m_ref, m_bat).sum())
+                if union > 0:
+                    assert inter / union >= 0.995
+        finally:
+            s_dec.close()
+
+    def test_adaptive_bioclip_compute_unit_by_detector(self, monkeypatch):
+        monkeypatch.delenv("KESTREL_COREML_CU_BIRD_SPECIES", raising=False)
+
+        p_v5 = AnalysisPipeline(use_gpu=True, detector_name="mdv5a")
+        p_v5.load_models()
+        assert p_v5.species_clf.providers_used == ["CoreMLNative(CPU_AND_GPU)"]
+
+        p_cedar = AnalysisPipeline(use_gpu=True, detector_name="mdv1000-cedar")
+        p_cedar.load_models()
+        assert p_cedar.species_clf.providers_used == ["CoreMLNative(CPU_AND_NE)"]
+
+        monkeypatch.setenv("KESTREL_COREML_CU_BIRD_SPECIES", "CPU_AND_GPU")
+        p_override = AnalysisPipeline(use_gpu=True, detector_name="mdv1000-cedar")
+        p_override.load_models()
+        assert p_override.species_clf.providers_used == ["CoreMLNative(CPU_AND_GPU)"]
+
+    def test_compact_mask_vs_full_res_crop_parity_on_real_fixture(self, set_d_path):
+        if not set_d_path.exists():
+            pytest.skip("set_d JPEG fixture absent")
+        jpgs = sorted(set_d_path.glob("*.JPG"))
+        if not jpgs:
+            pytest.skip("No JPG fixtures in set_d")
+
+        w = DetectorSAMHQWrapper(use_gpu=True, detector_name="mdv5a")
+        w.ensure_loaded()
+        checked = 0
+        for p in jpgs[:3]:
+            img = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
+            oh, ow = img.shape[:2]
+            dets = w.detect_animals(img, str(p), threshold=0.15)
+            if not dets:
+                continue
+            m_full, boxes_full, _, _ = w.segment_animals(img, dets, compact_masks=False)
+            m_cmp, boxes_cmp, _, _ = w.segment_animals(img, dets, compact_masks=True)
+            assert len(m_full) == len(m_cmp) == len(boxes_full) == len(boxes_cmp)
+            for i in range(len(m_full)):
+                assert max(m_cmp[i].shape) <= 1024
+                bf = w.get_square_crop_box(m_full[i])
+                bc = w.get_square_crop_box(m_cmp[i], orig_hw=(oh, ow))
+                tol = max(16, int(0.01 * max(oh, ow)))
+                for k in ("x_min", "x_max", "y_min", "y_max"):
+                    assert abs(bc[k] - bf[k]) <= tol, f"{p.name} det {i} {k}: {bc[k]} vs {bf[k]}"
+                checked += 1
+        assert checked >= 1
 
 
 class TestCoreMLPipelineRealFixtureParity:
