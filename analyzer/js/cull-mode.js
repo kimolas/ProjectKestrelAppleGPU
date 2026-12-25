@@ -160,6 +160,25 @@
     return KestrelQualityInfluence.rowQualityWith(r, ru.head_influence, ru.occlusion_influence);
   }
 
+  function qualityOfCrop(r, c) {
+    if (!c) return qualityOf(r);
+    const ru = S.session?.rules;
+    if (r.__moved || ru?.head_influence == null || ru?.occlusion_influence == null || typeof KestrelQualityInfluence?.scoreWith !== 'function') {
+      return parseNumber(c.quality ?? r.quality);
+    }
+    const base = Number(c.quality_base);
+    if (!Number.isFinite(base) || base < 0) return parseNumber(c.quality ?? r.quality);
+    const ph = Number(c.head_visible);
+    const po = Number(c.occluded);
+    return KestrelQualityInfluence.scoreWith(
+      base,
+      Number.isFinite(ph) && ph >= 0 && ph <= 1 ? ph : null,
+      Number.isFinite(po) && po >= 0 && po <= 1 ? po : null,
+      ru.head_influence,
+      ru.occlusion_influence,
+    );
+  }
+
   function photoOf(r) {
     return {
       key: r.filename,
@@ -824,14 +843,57 @@
       s.textContent = (S.group === 'species' ? T('Scene {i} of {n} for this bird', { i: same.indexOf(S.cur) + 1, n: same.length }) + ' · ' : '')
         + `${T.n(S.cur.rows.length, '{n} photo', '{n} photos')} · ${timeLabel(S.cur.time)}`;
     }
-    if (!S.cur || viewPass()) { h.append(t, s); return; }
+    const sameday = document.createElement('span');
+    sameday.className = 'cm-sameday';
+    sameday.hidden = true;
+    if (!S.cur || viewPass()) { h.append(t, s, sameday); return; }
     // The species chips replace the title; an earlier, read-only pass keeps the plain name.
     const row = document.createElement('span');
-    h.append(row, s);
+    h.append(row, s, sameday);
     const scene = S.cur;
     KestrelSpeciesRow.render(row, {
       rows: sceneRowsLive(scene), root: S.root, entry: (create) => sceneEntry(scene, create), selected: selSpecies(),
       onChanged: () => { rebuild(); queueSave(); render(); },
+    });
+  }
+
+  function jumpToSameDayScene(sc) {
+    if (!sc) return;
+    if (sc.rootPath && S.root && sc.rootPath !== S.root) {
+      showToast(window.KestrelSameDayBest.TEXT.jumpOtherFolder(folderBaseName(sc.rootPath), sc.bestRow?.filename || ''), 3200);
+      return;
+    }
+    const target = S.scenes.find(s => s.id === String(sc.sceneId));
+    if (!target) return;
+    go(target);
+    if (sc.bestRow && currentList().includes(sc.bestRow)) {
+      S.sel = sc.bestRow;
+      refreshSel();
+    }
+  }
+
+  function renderSameDayBest() {
+    const host = el('.cm-sameday');
+    if (!host || !window.KestrelSameDayBest) return;
+    if (S.favView || !S.cur || !S.sel) {
+      window.KestrelSameDayBest.renderBadge(host, null);
+      return;
+    }
+    const r = S.sel;
+    const activeCrop = !r.__moved ? getRowActiveCropState(r).activeCrop : null;
+    const fb = S.cur.species && S.cur.species !== TEXT.noBird && S.cur.species !== TEXT.unknownSpecies ? S.cur.species : '';
+    const res = window.KestrelSameDayBest.findSameDayBest(r, {
+      allRows: rows,
+      activeCrop,
+      fallbackSpecies: fb,
+      currentSceneRows: S.cur.rows,
+      qualityOf: qualityOfCrop,
+    });
+    window.KestrelSameDayBest.renderBadge(host, res, {
+      portal: S.el,
+      currentRoot: S.root,
+      onJump: jumpToSameDayScene,
+      onThresholdChanged: () => renderSameDayBest(),
     });
   }
 
@@ -1087,6 +1149,7 @@
     }
     renderInfo();
     renderKeys();
+    renderSameDayBest();
     KestrelSpeciesRow.select(speciesHost(), selSpecies());
     KestrelCullStage.show(S, r);
   }
@@ -1196,7 +1259,7 @@
       favorite: () => toggleFavorite(r, sh), bestFavorite: () => toggleFavorite(r, true), focusBird: () => { focusBird(); },
       confirmNext: () => (sh ? makeMainBird() : confirmNext()), cullMainBird: () => makeMainBird(),
       nextScene: () => step(sh || hit.ctrl ? -1 : 1), prevScene: () => step(-1),
-      close: () => KestrelCullStage.endZoom(S),
+      close: () => { if (window.KestrelSameDayBest?.closePopover?.()) return; KestrelCullStage.endZoom(S); },
       confirmSpecies: () => KestrelSpeciesRow.confirm(speciesHost()),
       speciesTag: () => KestrelSpeciesRow.openForSelected(speciesHost()),
     };
@@ -1361,6 +1424,7 @@
 
   async function exit() {
     if (!S.active) return;
+    window.KestrelSameDayBest?.closePopover?.();
     KestrelCullStage.endZoom(S);
     await flushSaves();
     unwireEvents();
@@ -1374,6 +1438,7 @@
   window.KestrelCullMode = {
     enter, exit, reload, render, rebuild, go, step, flushSaves, queueSave, queueSessionSave, pickBird,
     applyPicksAll, confirmAll, liveRows, shownRows, decisionOf, isNoBird, qualityOf, openScenes, orderedScenes, counts,
+    renderSameDayBest,
     get state() { return S; },
     TEXT,
   };

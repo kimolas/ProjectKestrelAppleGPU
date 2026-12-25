@@ -764,13 +764,58 @@
       if (_cropHover.inside) _syncCropHoverRow(_cropHoverRow());
       _renderCropHoverLayer();
       if (typeof psAfterSelect === 'function') psAfterSelect(r);
+      _renderSceneSameDayBest(r, scene, activeCrop);
     }
+
+    function _jumpToSameDayScene(sc) {
+      if (!sc || !sc.bestRow) return;
+      const target = scenes.find(s => Array.isArray(s.images) && s.images.includes(sc.bestRow));
+      if (!target) return;
+      if (_splitMode) exitSplitMode();
+      const idx = Math.max(0, target.images.indexOf(sc.bestRow));
+      _sceneEditDraft = null;
+      _sceneEditMode = false;
+      document.removeEventListener('keydown', _sceneKeyHandler);
+      sceneDlg.close();
+      openSceneDialog(target.id, idx);
+    }
+
+    function _renderSceneSameDayBest(r, scene, activeCrop) {
+      const host = el('#sceneTopbarSameDay');
+      if (!host || !window.KestrelSameDayBest) return;
+      if (!r || !scene) {
+        window.KestrelSameDayBest.renderBadge(host, null);
+        return;
+      }
+      const fallbackSpecies = Array.isArray(scene.species) && scene.species.length ? scene.species[0] : '';
+      const res = window.KestrelSameDayBest.findSameDayBest(r, {
+        allRows: rows,
+        activeCrop: activeCrop || null,
+        fallbackSpecies,
+        currentSceneRows: scene.images,
+      });
+      window.KestrelSameDayBest.renderBadge(host, res, {
+        portal: sceneDlg,
+        currentRoot: r.__rootPath || rootPath || '',
+        onJump: _jumpToSameDayScene,
+        onThresholdChanged: () => _renderSceneSameDayBest(r, scene, activeCrop),
+      });
+    }
+
+    window.refreshSceneSameDayBest = () => {
+      if (!sceneDlg?.open || !_currentScene) return;
+      const r = _currentScene.images?.[currentImageIndex];
+      if (!r) return;
+      const cropState = getRowActiveCropState(r);
+      _renderSceneSameDayBest(r, _currentScene, cropState.activeCrop);
+    };
 
     // Repaint the grid once, on close, if cull decisions changed while the
     // dialog was open. Navigating between scenes with the dialog still open
     // closes and reopens it, so the flag is only cleared once the dialog is
     // actually gone.
     sceneDlg?.addEventListener('close', () => {
+      window.KestrelSameDayBest?.closePopover?.();
       // Scene-to-scene navigation closes and immediately reopens the dialog.
       // The close event is queued, so by the time it runs the next scene may
       // already be showing -- leave the flag set and refresh on the real close.
@@ -1437,7 +1482,7 @@
           rows: sceneRows, root: sceneRows[0]?.__rootPath || rootPath,
           entry: (create) => _getSceneScenedataEntry(scene.id, create, sceneRows),
           selected: _activeBirdSpecies(scene),
-          onChanged: () => { renderTopbarTags(reloadScene(scene.id) || scene); renderScenes(); },
+          onChanged: () => { renderTopbarTags(reloadScene(scene.id) || scene); renderScenes(); window.refreshSceneSameDayBest?.(); },
         });
       }
 
@@ -2093,7 +2138,7 @@
         favorite: () => KestrelFavorites.toggleSceneViewerCurrent(hit.shift), bestFavorite: () => KestrelFavorites.toggleSceneViewerCurrent(true),
         focusBird: () => { if (typeof psFocusActive === 'function') psFocusActive(); },
         birdNumbers: () => { if (typeof psToggleIds === 'function') psToggleIds(); },
-        close: () => el('#closeDlg')?.click(),
+        close: () => { if (window.KestrelSameDayBest?.closePopover?.()) return; el('#closeDlg')?.click(); },
         confirmSpecies: () => _markCurrentSceneReviewed(),
         speciesTag: () => _openInlineTagInputForCurrentScene('species'),
         familyTag: () => _openInlineTagInputForCurrentScene('family'),

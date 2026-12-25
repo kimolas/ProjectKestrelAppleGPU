@@ -721,6 +721,20 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
             except (TypeError, ValueError):
                 n_rows = 2
             out['cull_mode_strip_rows'] = n_rows if n_rows in _ALLOWED_CULL_MODE_STRIP_ROWS else 2
+    if 'same_day_best_threshold' in data:
+        raw_thr = data.get('same_day_best_threshold')
+        if isinstance(raw_thr, str) and raw_thr.strip().lower() == 'off':
+            out['same_day_best_threshold'] = 0.0
+        elif isinstance(raw_thr, bool) or raw_thr is None:
+            out['same_day_best_threshold'] = 0.85
+        else:
+            try:
+                f_thr = float(raw_thr)
+            except (TypeError, ValueError):
+                f_thr = 0.85
+            if not math.isfinite(f_thr) or f_thr < 0.0 or f_thr > 1.0:
+                f_thr = 0.85
+            out['same_day_best_threshold'] = round(f_thr, 2)
     if 'keybindings' in data:
         out['keybindings'] = _sanitize_keybindings(data.get('keybindings'))
     if 'analyze_settings_view' in data:

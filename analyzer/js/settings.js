@@ -467,6 +467,7 @@
         const sel = document.getElementById(id);
         if (sel) sel.value = _qualityInfluence(getSetting(key, 'slight'));
       }
+      window.KestrelSameDayBest?.addSettingsRow?.();
       void window.KestrelSharedCrops?.refreshRow();
       const towerSel = document.getElementById('settingsTowerDevice');
       if (towerSel) {
@@ -591,6 +592,7 @@
         show_scientific_names: showScientificNames,
         ...(window.KestrelLanguageSettings ? KestrelLanguageSettings.read(existing) : {}),
         ...(window.KestrelMetadataSettings ? KestrelMetadataSettings.read(existing) : {}),
+        ...(window.KestrelSameDayBest ? KestrelSameDayBest.readSettingFromDialog(existing) : {}),
         keybindings: window.KestrelKeyboardSettings ? KestrelKeyboardSettings.apply() : existing.keybindings,
       };
       _autoSaveEnabled = autoSaveEnabled;
@@ -640,6 +642,10 @@
         if (sceneDlg?.open && _currentScene) {
           renderTopbarTags(_currentScene);
         }
+      }
+      if (typeof window.refreshSceneSameDayBest === 'function') window.refreshSceneSameDayBest();
+      if (window.KestrelCullMode?.state?.active && typeof window.KestrelCullMode.renderSameDayBest === 'function') {
+        window.KestrelCullMode.renderSameDayBest();
       }
     }
 
