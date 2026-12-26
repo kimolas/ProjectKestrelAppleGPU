@@ -230,75 +230,117 @@
         closeBtn.classList.toggle('hidden', !allTerminal);
       }
 
-      if (!_queuePanelExpanded) { body.classList.add('hidden'); if (controls) controls.classList.add('hidden'); return; }
-      body.classList.remove('hidden'); if (controls) controls.classList.remove('hidden');
+      // Compute dynamic ETA BEFORE the collapsed early-return so the header
+      // stays live even when the queue panel body is collapsed.
+      _seedSessionStateFromAnalyzeCache(items);
 
-      // ETA computation: secs/image from running item using TRUE baseline from folder inspection
       const cur = runningItems[0];
-      let secsPerImage = null;
-      // inspectionReady: inspection data exists for the running folder.
-      // Until it arrives, suppress ETA entirely (show "Calculating ETA…") so the early
-      // incorrect progress_cb(alreadyDone, total) call cannot produce a near-zero ETA.
       const normCurPath = normalizePath(cur?.path);
-      const inspectionReady = cur && _queueSessionStartState.has(normCurPath);
-      if (cur && inspectionReady && cur.elapsed_seconds > 0) {
+      const inspectionReady = cur && (_queueSessionStartState.has(normCurPath) || (cur.total > 0));
+      let secsPerImage = null;
+      const backendLiveSpi = Number(status.live_secs_per_image);
+      const backendFallbackSpi = Number(status.fallback_secs_per_image);
+      if (Number.isFinite(backendLiveSpi) && backendLiveSpi > 0) {
+        secsPerImage = backendLiveSpi;
+        _etaSmoothed = backendLiveSpi;
+      } else if (Number.isFinite(backendFallbackSpi) && backendFallbackSpi > 0) {
+        secsPerImage = backendFallbackSpi;
+      } else if (cur && inspectionReady && cur.elapsed_seconds > 0) {
+        // Legacy / mock fallback when backend doesn't report live_secs_per_image
         const sess = _queueSessionStartState.get(normCurPath);
-        const initialProcessed = sess.initialProcessed || 0;
+        const initialProcessed = (typeof cur.initial_processed === 'number' && cur.initial_processed > 0)
+          ? cur.initial_processed
+          : (sess ? (sess.initialProcessed || 0) : 0);
         const processedThisSession = Math.max(0, (cur.processed || 0) - initialProcessed);
-        if (processedThisSession > 0) {
+        if (processedThisSession >= 2) {
           const rawSecsPerImage = cur.elapsed_seconds / processedThisSession;
-          // Reset EMA if we moved to a different folder (compare normalized paths)
-          if (_etaLastPath !== normCurPath) { _etaSmoothed = null; _etaLastPath = normCurPath; }
-          // Exponential moving average (α=0.15) — smooths per-image jitter without
-          // lagging too far behind the true rate
-          const alpha = 0.15;
+          const alpha = 0.25;
           _etaSmoothed = _etaSmoothed === null ? rawSecsPerImage : alpha * rawSecsPerImage + (1 - alpha) * _etaSmoothed;
+          secsPerImage = _etaSmoothed;
+        } else if (_etaSmoothed !== null) {
           secsPerImage = _etaSmoothed;
         }
       }
 
+      const etaInfo = (window.KestrelAnalyzeEstimate && typeof window.KestrelAnalyzeEstimate.computeQueueEta === 'function')
+        ? window.KestrelAnalyzeEstimate.computeQueueEta({
+            items,
+            lookupSession: p => _queueSessionStartState.get(normalizePath(p)),
+            secsPerImage,
+          })
+        : {
+            secsPerImage,
+            imagesPerSec: secsPerImage ? (1 / secsPerImage) : null,
+            folderRemainingImages: cur && cur.total > 0 ? Math.max(0, cur.total - (cur.processed || 0)) : 0,
+            folderEtaSecs: (secsPerImage !== null && cur && cur.total > 0) ? secsPerImage * Math.max(0, cur.total - (cur.processed || 0)) : null,
+            pendingFolders: pendingItems.length,
+            pendingRemainingImages: 0,
+            pendingUnknownFolders: pendingItems.length,
+            totalRemainingImages: cur && cur.total > 0 ? Math.max(0, cur.total - (cur.processed || 0)) : 0,
+            queueEtaSecs: (secsPerImage !== null && cur && cur.total > 0) ? secsPerImage * Math.max(0, cur.total - (cur.processed || 0)) : null,
+            hasMultipleFolders: pendingItems.length > 0,
+          };
+
       // Show loading message if models are being loaded (early in run)
+      let showingLoadingMsg = false;
       if (running && cur) {
-        const overallEl = overallEtaEl;
         const loadingMsg = (cur.current_status_msg || '').toLowerCase().includes('load');
         if (loadingMsg || (cur.processed === 0 && cur.current_status_msg)) {
-          if (overallEl) { overallEl.textContent = `${cur.current_status_msg || T('Loading analyzer... please wait')}`; overallEl.classList.remove('hidden'); }
+          showingLoadingMsg = true;
+          if (overallEtaEl) {
+            overallEtaEl.textContent = `${cur.current_status_msg || T('Loading analyzer... please wait')}`;
+            overallEtaEl.title = overallEtaEl.textContent;
+            overallEtaEl.classList.remove('hidden');
+          }
           try { showLoadingAnalyzer(); } catch (e) { }
         } else {
           try { hideLoadingAnalyzer(); } catch (e) { }
         }
       }
 
-      // Overall ETA: aggregate remaining images across queue using inspection data for accuracy
-      if (overallEtaEl && running && cur) {
-        if (!inspectionReady) {
-          // Inspection data still in flight — show placeholder so user isn't misled
-          overallEtaEl.textContent = T('Calculating ETA…');
+      // Header ETA: show both current date folder ETA and complete queue ETA
+      if (overallEtaEl && running && cur && !showingLoadingMsg) {
+        if (paused) {
+          overallEtaEl.textContent = T('Paused');
+          overallEtaEl.title = '';
           overallEtaEl.classList.remove('hidden');
-        } else if (secsPerImage !== null) {
-          let totalRemaining = 0;
-          for (const item of items) {
-            const sess = _queueSessionStartState.get(item.path);
-            if (item.status === 'running' && item.total > 0) {
-              const remaining = Math.max(0, (item.total || 0) - (item.processed || 0));
-              totalRemaining += secsPerImage * remaining;
-            } else if (item.status === 'pending') {
-              const toAnalyze = sess && typeof sess.toAnalyze === 'number' ? sess.toAnalyze : 200;
-              totalRemaining += secsPerImage * toAnalyze;
-            }
-          }
-          if (totalRemaining > 5) {
-            overallEtaEl.textContent = T('about {time} left', { time: KestrelUtil.formatDuration(totalRemaining) });
+        } else if (etaInfo.secsPerImage === null) {
+          overallEtaEl.textContent = T('Calculating ETA…');
+          overallEtaEl.title = '';
+          overallEtaEl.classList.remove('hidden');
+        } else {
+          const rateLabel = _formatThroughputRate(etaInfo.imagesPerSec);
+          const folderDur = etaInfo.folderEtaSecs !== null ? KestrelUtil.formatDuration(etaInfo.folderEtaSecs) : '—';
+          const queueDurRaw = etaInfo.queueEtaSecs !== null ? KestrelUtil.formatDuration(etaInfo.queueEtaSecs) : '—';
+          const queueDur = etaInfo.pendingUnknownFolders > 0 && queueDurRaw !== '—' ? `${queueDurRaw}+` : queueDurRaw;
+          if (etaInfo.hasMultipleFolders) {
+            overallEtaEl.textContent = T('Folder {folder} · Total {total}', { folder: folderDur, total: queueDur });
+            const activeFolders = 1 + etaInfo.pendingFolders;
+            const tipParts = [
+              T('Current folder: {time} ({count} left)', { time: folderDur, count: etaInfo.folderRemainingImages.toLocaleString() }),
+              T('Complete queue: {time} ({count} left across {folders} folders)', { time: queueDur, count: etaInfo.totalRemainingImages.toLocaleString(), folders: activeFolders }),
+            ];
+            if (rateLabel) tipParts.push(rateLabel);
+            overallEtaEl.title = tipParts.join(' · ');
+            overallEtaEl.classList.remove('hidden');
+          } else if (etaInfo.folderEtaSecs !== null && etaInfo.folderEtaSecs > 0) {
+            overallEtaEl.textContent = T('about {time} left', { time: folderDur });
+            const tipParts = [
+              T('Current folder: {time} ({count} left)', { time: folderDur, count: etaInfo.folderRemainingImages.toLocaleString() }),
+            ];
+            if (rateLabel) tipParts.push(rateLabel);
+            overallEtaEl.title = tipParts.join(' · ');
             overallEtaEl.classList.remove('hidden');
           } else {
             overallEtaEl.classList.add('hidden');
           }
-        } else {
-          overallEtaEl.classList.add('hidden');
         }
-      } else if (overallEtaEl) {
+      } else if (overallEtaEl && !showingLoadingMsg) {
         overallEtaEl.classList.add('hidden');
       }
+
+      if (!_queuePanelExpanded) { body.classList.add('hidden'); if (controls) controls.classList.add('hidden'); return; }
+      body.classList.remove('hidden'); if (controls) controls.classList.remove('hidden');
 
       // Analysis rows persist between polls (keyed by folder path) and are
       // updated in place, so the progress bar animates instead of resetting and
@@ -315,7 +357,7 @@
         body.appendChild(analysisBox);
         body.appendChild(upgradeBox);
       }
-      _syncAnalysisRows(analysisBox, items, { inspectionReady, secsPerImage });
+      _syncAnalysisRows(analysisBox, items, { inspectionReady, secsPerImage: etaInfo.secsPerImage, etaInfo });
       _renderUpgradeRows(upgradeBox, upgrades);
 
       // Async: load thumbnails for any img[data-thumb-rel] elements. Only when the
@@ -347,6 +389,9 @@
       if (justFinishedItem && _queueRenderedOnce) {
         const run = donateRunFromQueueItem(justFinishedItem);
         setTimeout(() => checkDonationThresholdAsync(run), 2500);
+        // Pull freshly recorded perf_samples from backend settings.json so the
+        // Analyze dialog's pre-run estimates reflect our measured speed right away.
+        setTimeout(() => { window.refreshPerfSamplesFromBackend?.(); }, 1500);
       }
       _queueRenderedOnce = true;
       if (treeRescanNeeded) {
@@ -540,26 +585,49 @@
       const preview = div.querySelector('.queue-live-preview');
       const showRunning = isRunning && item.total > 0;
       const showDone = isDone && item.total > 0;
+      const isPending = item.status === 'pending';
       prog.hidden = !(showRunning || showDone);
       fill.classList.toggle('is-complete', showDone);
       if (showRunning) fill.style.width = Math.round((item.processed / item.total) * 100) + '%';
       else if (showDone) fill.style.width = '100%';
 
-      etaEl.hidden = !showRunning;
       preview.hidden = !(showRunning && item.current_export_path && hasPywebviewApi);
       if (showRunning) {
-        // One muted line: count, paused state, current file. The ETA lives in the
-        // panel header (queueOverallEta).
-        let line = T('{processed} of {total}', { processed: item.processed, total: item.total });
-        if (item.is_paused) line = T('{progress} · Paused', { progress: line });
-        if (item.current_filename) line += ` · ${item.current_filename}`;
-        etaEl.textContent = line;
+        const parts = [T('{processed} of {total}', { processed: item.processed, total: item.total })];
+        if (item.is_paused) {
+          parts.push(T('Paused'));
+        } else if (ctx && ctx.etaInfo && ctx.etaInfo.folderEtaSecs !== null && ctx.etaInfo.folderRemainingImages > 0) {
+          const folderDur = KestrelUtil.formatDuration(ctx.etaInfo.folderEtaSecs);
+          const rateTag = _formatThroughputRate(ctx.etaInfo.imagesPerSec);
+          parts.push(rateTag ? `~${folderDur} left (${rateTag})` : `~${folderDur} left`);
+        }
+        if (item.current_filename) parts.push(item.current_filename);
+        etaEl.textContent = parts.join(' · ');
+        etaEl.hidden = false;
         if (item.current_export_path) {
           // Paths go in data attributes; renderQueuePanel loads them after the pass.
           const thumb = preview.querySelector('img');
           thumb.dataset.thumbRel = item.current_export_path;
           thumb.dataset.thumbRoot = item.path;
         }
+      } else if (isPending) {
+        const sess = _queueSessionStartState.get(normalizePath(item.path));
+        const toAnalyze = sess
+          ? (item.delete_kestrel_on_start ? (sess.totalImages || 0) : (typeof sess.toAnalyze === 'number' ? sess.toAnalyze : (sess.totalImages || 0)))
+          : 0;
+        if (toAnalyze > 0) {
+          const countLabel = T.n(toAnalyze, '{n} photo', '{n} photos');
+          if (ctx && ctx.secsPerImage !== null) {
+            etaEl.textContent = `${countLabel} · ~${KestrelUtil.formatDuration(toAnalyze * ctx.secsPerImage)}`;
+          } else {
+            etaEl.textContent = countLabel;
+          }
+          etaEl.hidden = false;
+        } else {
+          etaEl.hidden = true;
+        }
+      } else {
+        etaEl.hidden = true;
       }
     }
 
@@ -714,12 +782,34 @@
       }
     }
 
-    // Normalize paths consistently: strip trailing slashes
+    // Normalize paths consistently: forward slashes and no trailing slash
     function normalizePath(p) {
       if (!p) return '';
-      let pp = String(p).trim();
-      while (pp && pp[pp.length - 1] in {'\\': 1, '/': 1}) pp = pp.slice(0, -1);
-      return pp;
+      return String(p).trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    }
+
+    /** Format live throughput compactly: "6.4/s" when >= 1/s, else "1.8s/img". */
+    function _formatThroughputRate(imagesPerSec) {
+      if (!Number.isFinite(imagesPerSec) || imagesPerSec <= 0) return '';
+      if (imagesPerSec >= 1) return `${imagesPerSec >= 10 ? imagesPerSec.toFixed(0) : imagesPerSec.toFixed(1)}/s`;
+      return `${(1 / imagesPerSec).toFixed(1)}s/img`;
+    }
+
+    /** Seed _queueSessionStartState immediately from analyzeDlgInspectionCache
+     *  so pending folder counts and complete-queue ETA are exact on the first tick. */
+    function _seedSessionStateFromAnalyzeCache(items) {
+      if (typeof analyzeDlgInspectionCache === 'undefined' || !analyzeDlgInspectionCache) return;
+      for (const item of items || []) {
+        const normPath = normalizePath(item?.path);
+        if (!normPath || _queueSessionStartState.has(normPath)) continue;
+        const info = analyzeDlgInspectionCache.get(normPath);
+        if (!info) continue;
+        _queueFolderInspections.set(normPath, info);
+        const initialProcessed = info.processed || 0;
+        const totalImages = info.total || 0;
+        const toAnalyze = Math.max(0, totalImages - initialProcessed);
+        _queueSessionStartState.set(normPath, { initialProcessed, totalImages, toAnalyze });
+      }
     }
 
     function startPollingQueue() {

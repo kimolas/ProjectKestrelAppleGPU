@@ -21,6 +21,34 @@
       return _EST.localRate(samples, useGpu);
     }
 
+    /** Pull fresh perf_samples_gpu / perf_samples_cpu from Python settings.json into
+     *  localStorage so estimates immediately reflect recent runs without a restart. */
+    async function refreshPerfSamplesFromBackend() {
+      try {
+        if (!hasPywebviewApi || !window.pywebview?.api?.get_settings) return false;
+        const res = await window.pywebview.api.get_settings();
+        const remote = res && res.success && res.settings;
+        if (!remote || typeof remote !== 'object') return false;
+        const cur = typeof loadSettings === 'function' ? loadSettings() : {};
+        let changed = false;
+        for (const k of ['perf_samples_gpu', 'perf_samples_cpu']) {
+          if (Array.isArray(remote[k])) {
+            const prevJson = JSON.stringify(cur[k] || []);
+            const nextJson = JSON.stringify(remote[k]);
+            if (prevJson !== nextJson) {
+              cur[k] = remote[k];
+              changed = true;
+            }
+          }
+        }
+        if (changed && typeof saveSettings === 'function') saveSettings(cur);
+        return changed;
+      } catch (_) {
+        return false;
+      }
+    }
+    window.refreshPerfSamplesFromBackend = refreshPerfSamplesFromBackend;
+
     function _buildUncertainBadge(sampledImgs) {
       const tip = T("Estimate is based on average hardware. Kestrel will refine this once you've analyzed ~{min} images on this machine (currently: {count}).",
         { min: _EST_MIN_SAMPLED_IMAGES_FOR_LOCAL, count: sampledImgs });
@@ -594,6 +622,8 @@ ${node.path}` : node.path);
     function _adlgAutoCheckRootsWithDirectWork() {
       for (const root of _adlgGetAllRoots()) {
         const norm = _adlgNormRoot(root.path);
+        const base = (norm.split('/').filter(Boolean).pop() || '').toLowerCase();
+        if (base === '_kestrel_rejects') continue;
         if (_adlgHasWork(analyzeDlgInspectionCache.get(norm))) analyzeDlgCheckedPaths.add(norm);
       }
     }
@@ -608,11 +638,14 @@ ${node.path}` : node.path);
     // ── Select all / Select none ──
     // "Select all" checks every loaded folder, subfolders included, that still has photos to
     // analyze. Finished folders stay as they are, so it never queues a re-analysis.
+    // Kestrel's internal _KESTREL_Rejects folders are always skipped.
     function _adlgFoldersWithWork() {
       const out = [];
       const walk = (n) => {
         if (!n) return;
         const norm = _adlgNormRoot(n.path);
+        const base = (norm.split('/').filter(Boolean).pop() || '').toLowerCase();
+        if (base === '_kestrel_rejects') return;
         if (_adlgHasWork(analyzeDlgInspectionCache.get(norm))) out.push(norm);
         if (n.children) n.children.forEach(walk);
       };
@@ -1118,6 +1151,14 @@ ${node.path}` : node.path);
         return;
       }
       window.invalidateFolderPipelineStatus?.();
+      // Pull any newly recorded perf_samples_gpu / perf_samples_cpu from backend
+      // settings.json so local ETA estimates reflect recent runs immediately.
+      refreshPerfSamplesFromBackend().then((changed) => {
+        if (changed) {
+          const dlg = document.getElementById('analyzeQueueDlg');
+          if (dlg && dlg.open) refreshAnalyzeDlgSummary();
+        }
+      }).catch(() => {});
       // Detection model now lives as a plain <select> in More options →
       // Finding subjects, defaulting to Accurate. Anything that isn't an
       // explicit 'fast' resolves to 'accurate'.

@@ -6,6 +6,7 @@ for folder analysis, and the _QueueItem dataclass used internally.
 
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import csv
 import os
@@ -221,9 +222,111 @@ def _write_live_jpeg(path: str, rgb, max_dim: int, quality: int) -> bool:
         return False
 
 
+_PERF_SAMPLE_DECAY = 0.85
+_PERF_SAMPLE_MIN_IMGS = 100
+
+
+def _recency_weighted_rate(samples, min_imgs: int = _PERF_SAMPLE_MIN_IMGS) -> float | None:
+    """Recency-weighted seconds/image over persisted perf_samples.
+
+    Mirrors ``analyze-estimate.js:localRate`` so the queue's warm-prior ETA
+    before the first 2 images complete matches the Analyze dialog estimate and
+    adapts quickly when hardware or pipeline optimizations change speed.
+    """
+    if not isinstance(samples, list):
+        return None
+    valid = []
+    total_imgs = 0
+    for s in samples:
+        if not isinstance(s, dict):
+            continue
+        try:
+            imgs = float(s.get('imgs', 0))
+            secs = float(s.get('secs', 0))
+        except (TypeError, ValueError):
+            continue
+        if imgs > 0 and secs > 0:
+            valid.append((imgs, secs))
+            total_imgs += imgs
+    if total_imgs < min_imgs or not valid:
+        return None
+    w_secs = 0.0
+    w_imgs = 0.0
+    n = len(valid)
+    for idx, (imgs, secs) in enumerate(valid):
+        age = (n - 1) - idx
+        w = _PERF_SAMPLE_DECAY ** age
+        w_secs += secs * w
+        w_imgs += imgs * w
+    if w_imgs <= 0:
+        return None
+    return w_secs / w_imgs
+
+
+class _ThroughputTracker:
+    """Sliding-window per-image throughput estimator (paused-time & model-load free).
+
+    Records inter-image completion intervals ``(active_ts, dt, delta_imgs)``
+    over a rolling window of recent active compute time so live ETAs scale
+    dynamically as speed changes and carry smoothly across consecutive folders
+    in the same queue run without being skewed by initial model loading.
+    """
+
+    def __init__(self, window_sec: float = 30.0, max_entries: int = 60, min_keep: int = 5):
+        self._window_sec = float(window_sec)
+        self._max_entries = int(max_entries)
+        self._min_keep = int(min_keep)
+        self._entries: deque = deque()   # (active_ts, dt, count)
+        self._last_tick: float | None = None
+
+    def reset(self) -> None:
+        self._entries.clear()
+        self._last_tick = None
+
+    def start_folder(self) -> None:
+        """Reset only the per-folder anchor; keep the rolling window across folders."""
+        self._last_tick = None
+
+    def record_tick(self, active_now: float, delta: int) -> None:
+        if delta <= 0:
+            return
+        if self._last_tick is None:
+            # Anchor on the first completed image of a folder so one-time model
+            # load and folder scan overhead never pollute the per-image rate.
+            self._last_tick = active_now
+            return
+        dt = active_now - self._last_tick
+        self._last_tick = active_now
+        if dt <= 0.0 or dt > 120.0 * delta:
+            return
+        self._entries.append((active_now, dt, int(delta)))
+        while len(self._entries) > self._max_entries:
+            self._entries.popleft()
+        cutoff = active_now - self._window_sec
+        while len(self._entries) > self._min_keep and self._entries[0][0] < cutoff:
+            self._entries.popleft()
+
+    def secs_per_image(self, min_images: int = 2) -> float | None:
+        if not self._entries:
+            return None
+        total_imgs = 0
+        w_dt = 0.0
+        w_imgs = 0.0
+        n = len(self._entries)
+        for idx, (_, dt, cnt) in enumerate(self._entries):
+            total_imgs += cnt
+            w = 0.94 ** ((n - 1) - idx)
+            w_dt += dt * w
+            w_imgs += cnt * w
+        if total_imgs < min_images or w_imgs <= 0.0 or w_dt <= 0.0:
+            return None
+        return w_dt / w_imgs
+
+
 class _QueueItem:
     __slots__ = ('path', 'name', 'status', 'processed', 'total', 'error',
                  'start_time', 'end_time', 'paused_duration', 'pause_start_time',
+                 'processing_start_mono', 'last_image_mono', 'got_baseline',
                  'current_filename', 'current_export_path', 'current_status_msg',
                  'current_overlay_rel', 'current_crops_rel', 'current_detections',
                  'current_quality_results', 'current_species_results',
@@ -249,6 +352,9 @@ class _QueueItem:
         self.end_time: float | None = None
         self.paused_duration: float = 0.0
         self.pause_start_time: float | None = None
+        self.processing_start_mono: float | None = None
+        self.last_image_mono: float | None = None
+        self.got_baseline: bool = False
         self.current_filename: str = ''
         self.current_export_path: str = ''
         self.current_status_msg: str = ''
@@ -305,6 +411,8 @@ class _QueueItem:
             'live_crops_ver': self.live_crops_ver,
             'warning': self.warning,
             'files_this_run': max(0, self.processed - self.initial_processed),
+            'initial_processed': self.initial_processed,
+            'delete_kestrel_on_start': bool(self.delete_kestrel_on_start),
             'scene_total': self.scene_total,
             'species_regions': list(self.species_regions) if self.species_regions else None,
         }
@@ -344,6 +452,24 @@ class QueueManager:
         # A lost device cannot be recovered inside this process, so it stays
         # set until the app is restarted; the UI shows a banner.
         self._gpu_lost: dict | None = None
+        # Dynamic sliding-window throughput tracker & pause-aware monotonic clock
+        self._throughput = _ThroughputTracker()
+        self._pause_started_mono: float | None = None
+        self._paused_total_mono: float = 0.0
+        self._fallback_secs_per_image: float | None = None
+
+    def _active_now(self) -> float:
+        """Monotonic active-compute clock that freezes while the queue is paused."""
+        now = _time_mod.monotonic() if self._pause_started_mono is None else self._pause_started_mono
+        return now - self._paused_total_mono
+
+    def _load_fallback_rate(self) -> float | None:
+        try:
+            settings = load_persisted_settings()
+            mode_key = 'perf_samples_gpu' if self._use_gpu else 'perf_samples_cpu'
+            return _recency_weighted_rate(settings.get(mode_key))
+        except Exception:
+            return None
 
     # ---- public read-only properties ----
 
@@ -422,6 +548,8 @@ class QueueManager:
 
     def get_status(self) -> dict:
         with self._lock:
+            live_spi = self._throughput.secs_per_image()
+            fb_spi = self._fallback_secs_per_image
             return {
                 'available': _PIPELINE_AVAILABLE,
                 'unavailable_reason': _pipeline_import_error if not _PIPELINE_AVAILABLE else '',
@@ -430,6 +558,9 @@ class QueueManager:
                 'items': [it.to_dict() for it in self._items],
                 'gpu_lost': dict(self._gpu_lost) if self._gpu_lost else None,
                 'gpu_mode': self._gpu_mode(),
+                'live_secs_per_image': round(live_spi, 4) if live_spi is not None else None,
+                'live_images_per_sec': round(1.0 / live_spi, 2) if live_spi and live_spi > 0 else None,
+                'fallback_secs_per_image': round(fb_spi, 4) if fb_spi is not None else None,
             }
 
     def _gpu_mode(self):
@@ -552,6 +683,10 @@ class QueueManager:
                     parallel_prefetch_num = 3
                 self._parallel_prefetch = max(1, min(5, parallel_prefetch_num))
                 self._retry_errored = bool(retry_errored)
+                self._throughput.reset()
+                self._pause_started_mono = None
+                self._paused_total_mono = 0.0
+                self._fallback_secs_per_image = self._load_fallback_rate()
                 self._worker_claimed = True
                 self._thread = threading.Thread(target=self._run, daemon=True, name='kestrel-queue')
                 # Start under the lock too. If start() ran outside it, a second
@@ -571,6 +706,8 @@ class QueueManager:
     def pause(self) -> dict:
         self._pause_event.clear()
         with self._lock:
+            if self._pause_started_mono is None:
+                self._pause_started_mono = _time_mod.monotonic()
             running = next((it for it in self._items if it.status == 'running'), None)
             if running is not None and running.pause_start_time is None:
                 running.pause_start_time = _time_mod.time()
@@ -578,6 +715,9 @@ class QueueManager:
 
     def resume(self) -> dict:
         with self._lock:
+            if self._pause_started_mono is not None:
+                self._paused_total_mono += max(0.0, _time_mod.monotonic() - self._pause_started_mono)
+                self._pause_started_mono = None
             running = next((it for it in self._items if it.status == 'running'), None)
             if running is not None and running.pause_start_time is not None:
                 running.paused_duration += _time_mod.time() - running.pause_start_time
@@ -589,6 +729,9 @@ class QueueManager:
         self._cancel_event.set()
         self._pause_event.set()
         with self._lock:
+            if self._pause_started_mono is not None:
+                self._paused_total_mono += max(0.0, _time_mod.monotonic() - self._pause_started_mono)
+                self._pause_started_mono = None
             for it in self._items:
                 if it.status == 'pending':
                     it.status = 'cancelled'
@@ -753,6 +896,10 @@ class QueueManager:
                 item.status = "running"
                 item.start_time = _time_mod.time()
                 item.initial_processed = 0
+                item.got_baseline = False
+                item.processing_start_mono = None
+                item.last_image_mono = None
+                self._throughput.start_folder()
 
             try:
                 current_settings = load_persisted_settings()
@@ -774,8 +921,23 @@ class QueueManager:
 
                 def _on_progress(processed, total, _it=item):
                     with self._lock:
-                        if _it.initial_processed == 0 and processed > 0 and _it.processed == 0:
+                        if not _it.got_baseline:
+                            # pipeline.py emits progress_cb(already_done, total)
+                            # once BEFORE load_models(). Record that as the true
+                            # starting baseline so neither already-done files nor
+                            # image #1 gets miscounted.
+                            _it.got_baseline = True
                             _it.initial_processed = processed
+                            _it.processed = processed
+                            _it.total = total
+                            return
+                        delta = processed - _it.processed
+                        if delta > 0:
+                            now_active = self._active_now()
+                            if _it.processing_start_mono is None:
+                                _it.processing_start_mono = now_active
+                            _it.last_image_mono = now_active
+                            self._throughput.record_tick(now_active, delta)
                         _it.processed = processed
                         _it.total = total
 
@@ -995,12 +1157,22 @@ class QueueManager:
 
             # Local perf sample, bucketed by compute mode. Used by the Analyze
             # dialog to swap the hardcoded baseline estimate for a per-machine
-            # rolling average once enough samples have accrued. Discards small
-            # or implausibly-slow runs to avoid poisoning the average:
-            #   - imgs < 10: first-folder model-load dominates wall time
-            #   - secs/img > 120: something went wrong (e.g. model load failure)
-            if files_this_session >= 10 and elapsed > 0:
-                secs_per_img = elapsed / files_this_session
+            # recency-weighted average once enough samples have accrued.
+            # Prefer pure active processing time (between image #1 and the last
+            # image, scaled to files_this_session) so one-time model loading on
+            # the first folder does not skew the recorded speed.
+            perf_elapsed = elapsed
+            if (
+                files_this_session >= 2
+                and item.processing_start_mono is not None
+                and item.last_image_mono is not None
+                and item.last_image_mono > item.processing_start_mono
+            ):
+                active_span = item.last_image_mono - item.processing_start_mono
+                perf_elapsed = active_span * (files_this_session / float(files_this_session - 1))
+
+            if files_this_session >= 10 and perf_elapsed > 0:
+                secs_per_img = perf_elapsed / files_this_session
                 if secs_per_img <= 120.0:
                     mode_key = 'perf_samples_gpu' if self._use_gpu else 'perf_samples_cpu'
                     samples = settings.get(mode_key) or []
@@ -1008,10 +1180,12 @@ class QueueManager:
                         samples = []
                     samples.append({
                         'imgs': int(files_this_session),
-                        'secs': round(float(elapsed), 1),
+                        'secs': round(float(perf_elapsed), 2),
                         'ts': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                     })
                     settings[mode_key] = samples[-50:]
+                    with self._lock:
+                        self._fallback_secs_per_image = _recency_weighted_rate(settings[mode_key])
 
             save_persisted_settings(settings)
 

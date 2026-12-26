@@ -11,15 +11,31 @@
   const LOCAL_BASELINE_CPU = 10.0;
   const MIN_IMAGES_TO_ESTIMATE = 50;
   const MIN_SAMPLED_FOR_LOCAL = 100;
+  const LOCAL_RATE_RECENCY_DECAY = 0.85;
 
-  /** Seconds per photo on this computer: { rate, source: 'local'|'baseline', sampledImgs }. */
+  /**
+   * Seconds per photo on this computer: { rate, source: 'local'|'baseline', sampledImgs }.
+   * Uses an exponentially recency-weighted average over valid samples so speedups
+   * (e.g. GPU/ANE optimizations or hardware upgrades) update the estimate rapidly
+   * instead of being anchored by dozens of older runs.
+   */
   function localRate(samples, useGpu) {
-    let imgs = 0, secs = 0;
+    const valid = [];
+    let imgs = 0;
     for (const s of Array.isArray(samples) ? samples : []) {
       const i = Number(s && s.imgs), t = Number(s && s.secs);
-      if (i > 0 && t > 0) { imgs += i; secs += t; }
+      if (i > 0 && t > 0) { valid.push([i, t]); imgs += i; }
     }
-    if (imgs >= MIN_SAMPLED_FOR_LOCAL) return { rate: secs / imgs, source: 'local', sampledImgs: imgs };
+    if (imgs >= MIN_SAMPLED_FOR_LOCAL && valid.length > 0) {
+      let wSecs = 0, wImgs = 0;
+      const n = valid.length;
+      for (let idx = 0; idx < n; idx++) {
+        const w = Math.pow(LOCAL_RATE_RECENCY_DECAY, (n - 1) - idx);
+        wImgs += valid[idx][0] * w;
+        wSecs += valid[idx][1] * w;
+      }
+      if (wImgs > 0) return { rate: wSecs / wImgs, source: 'local', sampledImgs: imgs };
+    }
     return { rate: useGpu ? LOCAL_BASELINE_GPU : LOCAL_BASELINE_CPU, source: 'baseline', sampledImgs: imgs };
   }
 
@@ -140,8 +156,97 @@
     return { ...base, kind: 'analyze', images: notDone };
   }
 
+  /**
+   * Compute dynamic current-folder and complete-queue ETAs from live queue status.
+   *
+   * @param {object} opts
+   *   items: Array of queue items ({ path, status, total, processed, delete_kestrel_on_start })
+   *   lookupSession: (path) => ({ initialProcessed, totalImages, toAnalyze } | undefined)
+   *   secsPerImage: number | null  (dynamic rate; null if not yet available)
+   * @returns {{
+   *   secsPerImage: number | null,
+   *   imagesPerSec: number | null,
+   *   folderRemainingImages: number,
+   *   folderEtaSecs: number | null,
+   *   pendingFolders: number,
+   *   pendingRemainingImages: number,
+   *   pendingUnknownFolders: number,
+   *   totalRemainingImages: number,
+   *   queueEtaSecs: number | null,
+   *   hasMultipleFolders: boolean,
+   * }}
+   */
+  function computeQueueEta(opts) {
+    const items = Array.isArray(opts && opts.items) ? opts.items : [];
+    const lookup = typeof (opts && opts.lookupSession) === 'function' ? opts.lookupSession : () => undefined;
+    const rawRate = Number(opts && opts.secsPerImage);
+    const secsPerImage = (Number.isFinite(rawRate) && rawRate > 0) ? rawRate : null;
+    const imagesPerSec = secsPerImage !== null ? (1 / secsPerImage) : null;
+
+    let folderRemainingImages = 0;
+    let hasRunningWithTotal = false;
+    let pendingFolders = 0;
+    let pendingRemainingImages = 0;
+    let pendingUnknownFolders = 0;
+
+    for (const item of items) {
+      if (!item) continue;
+      if (item.status === 'running') {
+        const total = Number(item.total) || 0;
+        const processed = Number(item.processed) || 0;
+        if (total > 0) {
+          hasRunningWithTotal = true;
+          folderRemainingImages += Math.max(0, total - processed);
+        } else {
+          const sess = lookup(item.path);
+          if (sess) {
+            const est = item.delete_kestrel_on_start
+              ? (Number(sess.totalImages) || 0)
+              : (typeof sess.toAnalyze === 'number' ? sess.toAnalyze : 0);
+            if (est > 0) {
+              hasRunningWithTotal = true;
+              folderRemainingImages += Math.max(0, est);
+            }
+          }
+        }
+      } else if (item.status === 'pending') {
+        pendingFolders++;
+        const sess = lookup(item.path);
+        if (sess && typeof sess.totalImages === 'number') {
+          const toAnalyze = item.delete_kestrel_on_start
+            ? Math.max(0, Number(sess.totalImages) || 0)
+            : Math.max(0, typeof sess.toAnalyze === 'number' ? sess.toAnalyze : (Number(sess.totalImages) || 0));
+          pendingRemainingImages += toAnalyze;
+        } else {
+          pendingUnknownFolders++;
+        }
+      }
+    }
+
+    const totalRemainingImages = folderRemainingImages + pendingRemainingImages;
+    const folderEtaSecs = (secsPerImage !== null && hasRunningWithTotal)
+      ? secsPerImage * folderRemainingImages
+      : null;
+    const queueEtaSecs = (secsPerImage !== null && (hasRunningWithTotal || pendingRemainingImages > 0))
+      ? secsPerImage * totalRemainingImages
+      : null;
+
+    return {
+      secsPerImage,
+      imagesPerSec,
+      folderRemainingImages,
+      folderEtaSecs,
+      pendingFolders,
+      pendingRemainingImages,
+      pendingUnknownFolders,
+      totalRemainingImages,
+      queueEtaSecs,
+      hasMultipleFolders: pendingFolders > 0,
+    };
+  }
+
   window.KestrelAnalyzeEstimate = {
-    MIN_IMAGES_TO_ESTIMATE, MIN_SAMPLED_FOR_LOCAL,
-    localRate, cloudParams, simulateCloudJob, cloudEstimate, planFolder,
+    MIN_IMAGES_TO_ESTIMATE, MIN_SAMPLED_FOR_LOCAL, LOCAL_RATE_RECENCY_DECAY,
+    localRate, cloudParams, simulateCloudJob, cloudEstimate, planFolder, computeQueueEta,
   };
 })();

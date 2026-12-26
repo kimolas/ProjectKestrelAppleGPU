@@ -1745,7 +1745,11 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                     name = entry.name
-                    if name.startswith('.') or name in ('__pycache__', '$RECYCLE.BIN', 'System Volume Information'):
+                    if (
+                        name.startswith('.')
+                        or name in ('__pycache__', '$RECYCLE.BIN', 'System Volume Information')
+                        or name.lower() == '_kestrel_rejects'
+                    ):
                         continue
                     node_count[0] += 1
                     full = entry.path
