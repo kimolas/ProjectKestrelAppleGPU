@@ -3618,6 +3618,104 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         """Cancel the analysis queue (marks pending items as cancelled)."""
         return _queue_manager.cancel()
 
+    def resume_persisted_queue(self):
+        """Restore and resume any analysis queue saved from the previous session.
+
+        Idempotent per app instance and a no-op if a queue is already active.
+        Missing/ejected folders are skipped cleanly rather than aborting resume.
+        """
+        try:
+            if getattr(self, '_persisted_queue_resumed', False):
+                return {'success': True, 'resumed': False, 'count': 0, 'paused': False, 'skipped_paths': []}
+            self._persisted_queue_resumed = True
+
+            cur_status = _queue_manager.get_status()
+            if cur_status.get('running') or any(
+                it.get('status') in ('running', 'pending') for it in (cur_status.get('items') or [])
+            ):
+                return {'success': True, 'resumed': False, 'count': 0, 'paused': False, 'skipped_paths': []}
+
+            settings = load_persisted_settings()
+            saved = settings.get('queue_resume_state') if isinstance(settings, dict) else None
+            if not isinstance(saved, dict) or not saved.get('items'):
+                return {'success': True, 'resumed': False, 'count': 0, 'paused': False, 'skipped_paths': []}
+
+            if diagnostics_bridge.is_running():
+                return {'success': True, 'resumed': False, 'count': 0, 'paused': False, 'skipped_paths': []}
+
+            validated_paths = []
+            skipped_paths = []
+            per_item_options = {}
+            for entry in saved.get('items') or []:
+                if not isinstance(entry, dict):
+                    continue
+                raw = entry.get('path')
+                if not raw:
+                    continue
+                root_real, err = self._validate_root_dir(raw, context='resume_persisted_queue', require_exists=True)
+                if err or not root_real:
+                    skipped_paths.append(str(raw))
+                    continue
+                if root_real not in validated_paths:
+                    validated_paths.append(root_real)
+                per_item_options[root_real] = {
+                    'delete_kestrel_on_start': bool(entry.get('delete_kestrel_on_start', False)),
+                    'skip_if_already_done': bool(entry.get('skip_if_already_done', False)),
+                    'species_regions': self._sanitize_species_regions(entry.get('species_regions')),
+                }
+
+            if not validated_paths:
+                settings.pop('queue_resume_state', None)
+                save_persisted_settings(settings)
+                return {
+                    'success': True,
+                    'resumed': False,
+                    'count': 0,
+                    'paused': False,
+                    'skipped_paths': skipped_paths,
+                }
+
+            was_paused = bool(saved.get('was_paused', False))
+            res = _queue_manager.enqueue(
+                validated_paths,
+                use_gpu=bool(saved.get('use_gpu', True)),
+                wildlife_enabled=bool(saved.get('wildlife_enabled', True)),
+                species_detection_enabled=bool(saved.get('species_detection_enabled', True)),
+                detector_name=str(saved.get('detector_name') or 'mdv5a'),
+                detection_threshold=float(saved.get('detection_threshold', 0.15)),
+                scene_time_threshold=float(saved.get('scene_time_threshold', 1.0)),
+                scene_break_gap_seconds=float(saved.get('scene_break_gap_seconds', 0.0)),
+                mask_threshold=float(saved.get('mask_threshold', 0.5)),
+                max_bird_crops=int(saved.get('max_bird_crops', 10)),
+                parallel_prefetch=int(saved.get('parallel_prefetch', 3)),
+                retry_errored=bool(saved.get('retry_errored', False)),
+                per_item_options=per_item_options,
+                start_paused=was_paused,
+            )
+            if not (isinstance(res, dict) and res.get('success')):
+                return {
+                    'success': False,
+                    'resumed': False,
+                    'count': 0,
+                    'paused': was_paused,
+                    'skipped_paths': skipped_paths,
+                    'error': (res.get('error') if isinstance(res, dict) else 'Resume enqueue failed'),
+                }
+            info(
+                f'[queue] Resumed persisted queue: {len(validated_paths)} folder(s), '
+                f'paused={was_paused}, skipped={len(skipped_paths)}'
+            )
+            return {
+                'success': True,
+                'resumed': True,
+                'count': len(validated_paths),
+                'paused': was_paused,
+                'skipped_paths': skipped_paths,
+            }
+        except Exception as e:
+            error(f'[API] resume_persisted_queue error: {e}')
+            return {'success': False, 'resumed': False, 'count': 0, 'paused': False, 'error': str(e)}
+
     def get_queue_status(self):
         """Return the current state of the analysis queue.
 

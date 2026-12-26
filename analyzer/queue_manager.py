@@ -457,6 +457,9 @@ class QueueManager:
         self._pause_started_mono: float | None = None
         self._paused_total_mono: float = 0.0
         self._fallback_secs_per_image: float | None = None
+        # True while stopping the worker for an app quit (preserve queue_resume_state
+        # instead of clearing it like an explicit user cancel).
+        self._shutting_down_for_exit: bool = False
 
     def _active_now(self) -> float:
         """Monotonic active-compute clock that freezes while the queue is paused."""
@@ -581,6 +584,66 @@ class QueueManager:
 
     # ---- control ----
 
+    def _snapshot_for_persistence_locked(self, was_paused: bool | None = None) -> dict | None:
+        """Build a JSON-serializable snapshot of all unfinished (running + pending) items.
+
+        Caller MUST hold ``self._lock``. Running items have already passed their
+        pre-start ``.kestrel`` wipe (if any), so their persisted
+        ``delete_kestrel_on_start`` is always ``False`` — on relaunch they resume
+        from ``.kestrel/kestrel_database.csv`` instead of starting over.
+        """
+        remaining = []
+        for it in self._items:
+            if it.status not in ('running', 'pending'):
+                continue
+            entry = {
+                'path': it.path,
+                'delete_kestrel_on_start': False if it.status == 'running' else bool(it.delete_kestrel_on_start),
+                'skip_if_already_done': bool(it.skip_if_already_done),
+            }
+            if it.species_regions:
+                entry['species_regions'] = list(it.species_regions)
+            remaining.append(entry)
+        if not remaining:
+            return None
+        paused_flag = self.is_paused if was_paused is None else bool(was_paused)
+        return {
+            'items': remaining,
+            'use_gpu': bool(self._use_gpu),
+            'wildlife_enabled': bool(self._wildlife_enabled),
+            'species_detection_enabled': bool(self._species_detection_enabled),
+            'detector_name': self._detector_name,
+            'detection_threshold': float(self._detection_threshold),
+            'scene_time_threshold': float(self._scene_time_threshold),
+            'scene_break_gap_seconds': float(self._scene_break_gap_seconds),
+            'mask_threshold': float(self._mask_threshold),
+            'max_bird_crops': int(self._max_bird_crops),
+            'parallel_prefetch': int(self._parallel_prefetch),
+            'retry_errored': bool(self._retry_errored),
+            'was_paused': paused_flag,
+            'saved_at_utc': _utc_timestamp(),
+        }
+
+    def _persist_queue_state(self, *, force_clear: bool = False, was_paused: bool | None = None) -> None:
+        """Write or clear ``queue_resume_state`` in persisted settings. Never raises."""
+        try:
+            with self._lock:
+                if not force_clear and self._shutting_down_for_exit:
+                    return
+                snapshot = None if force_clear else self._snapshot_for_persistence_locked(was_paused=was_paused)
+            settings = load_persisted_settings()
+            if not isinstance(settings, dict):
+                settings = {}
+            if snapshot is not None:
+                settings['queue_resume_state'] = snapshot
+            else:
+                if 'queue_resume_state' not in settings:
+                    return
+                settings.pop('queue_resume_state', None)
+            save_persisted_settings(settings)
+        except Exception as exc:
+            warn(f'[queue] Failed to persist queue resume state: {exc}')
+
     def enqueue(
         self,
         paths: list,
@@ -602,6 +665,7 @@ class QueueManager:
         # the worker reaches that folder, and to silently-skip folders the
         # user accidentally queued that are already fully analyzed.
         per_item_options: dict | None = None,
+        start_paused: bool = False,
     ) -> dict:
         if not _PIPELINE_AVAILABLE:
             return {'success': False, 'error': f'Analysis could not start: {_pipeline_import_error}'}
@@ -660,7 +724,11 @@ class QueueManager:
             should_start = not self._worker_claimed
             if should_start:
                 self._cancel_event.clear()
-                self._pause_event.set()
+                self._shutting_down_for_exit = False
+                if start_paused:
+                    self._pause_event.clear()
+                else:
+                    self._pause_event.set()
                 self._use_gpu = use_gpu
                 self._wildlife_enabled = wildlife_enabled
                 self._species_detection_enabled = bool(species_detection_enabled)
@@ -684,7 +752,7 @@ class QueueManager:
                 self._parallel_prefetch = max(1, min(5, parallel_prefetch_num))
                 self._retry_errored = bool(retry_errored)
                 self._throughput.reset()
-                self._pause_started_mono = None
+                self._pause_started_mono = _time_mod.monotonic() if start_paused else None
                 self._paused_total_mono = 0.0
                 self._fallback_secs_per_image = self._load_fallback_rate()
                 self._worker_claimed = True
@@ -701,6 +769,8 @@ class QueueManager:
                     self._worker_claimed = False
                     self._thread = None
                     raise
+        if added > 0:
+            self._persist_queue_state()
         return {'success': True, 'added': added}
 
     def pause(self) -> dict:
@@ -711,6 +781,7 @@ class QueueManager:
             running = next((it for it in self._items if it.status == 'running'), None)
             if running is not None and running.pause_start_time is None:
                 running.pause_start_time = _time_mod.time()
+        self._persist_queue_state(was_paused=True)
         return {'success': True, 'paused': True}
 
     def resume(self) -> dict:
@@ -723,9 +794,12 @@ class QueueManager:
                 running.paused_duration += _time_mod.time() - running.pause_start_time
                 running.pause_start_time = None
         self._pause_event.set()
+        self._persist_queue_state(was_paused=False)
         return {'success': True, 'paused': False}
 
     def cancel(self) -> dict:
+        with self._lock:
+            self._shutting_down_for_exit = False
         self._cancel_event.set()
         self._pause_event.set()
         with self._lock:
@@ -738,7 +812,40 @@ class QueueManager:
             running = next((it for it in self._items if it.status == 'running'), None)
             if running is not None:
                 running.current_status_msg = 'Cancelling\u2026'
+        self._persist_queue_state(force_clear=True)
         return {'success': True}
+
+    def shutdown_for_exit(self) -> dict:
+        """Stop the worker cleanly for app quit while preserving the remaining queue.
+
+        Unlike :meth:`cancel`, pending folders are kept in ``queue_resume_state``
+        (along with the interrupted running folder so it resumes from its saved
+        CSV rows on the next launch).
+        """
+        was_paused = self.is_paused
+        with self._lock:
+            snapshot = self._snapshot_for_persistence_locked(was_paused=was_paused)
+            self._shutting_down_for_exit = True
+            if self._pause_started_mono is not None:
+                self._paused_total_mono += max(0.0, _time_mod.monotonic() - self._pause_started_mono)
+                self._pause_started_mono = None
+            running = next((it for it in self._items if it.status == 'running'), None)
+            if running is not None:
+                running.current_status_msg = 'Saving progress to resume on next launch\u2026'
+        try:
+            settings = load_persisted_settings()
+            if not isinstance(settings, dict):
+                settings = {}
+            if snapshot is not None:
+                settings['queue_resume_state'] = snapshot
+            else:
+                settings.pop('queue_resume_state', None)
+            save_persisted_settings(settings)
+        except Exception as exc:
+            warn(f'[queue] Failed to save queue state on exit: {exc}')
+        self._cancel_event.set()
+        self._pause_event.set()
+        return {'success': True, 'saved_count': len(snapshot['items']) if snapshot else 0}
 
     def join_worker(self, timeout: float | None = 120.0) -> bool:
         """Block until the analysis worker thread stops (e.g. after :meth:`cancel`).
@@ -818,6 +925,12 @@ class QueueManager:
                 pass
 
         while not self._cancel_event.is_set():
+            # Respect pause even before starting the very first item (e.g. when
+            # restoring a queue that was paused before quitting).
+            while not self._pause_event.is_set() and not self._cancel_event.is_set():
+                self._pause_event.wait(timeout=0.25)
+            if self._cancel_event.is_set():
+                break
             item = self._take_next_pending()
             if item is None:
                 break
@@ -884,6 +997,9 @@ class QueueManager:
                 try:
                     _wipe_kestrel_dir(item.path)
                     info(f"[queue] Deleted .kestrel for {item.name!r} (per-item flag)")
+                    # Once wiped, never wipe again if the app quits mid-folder and resumes.
+                    with self._lock:
+                        item.delete_kestrel_on_start = False
                 except Exception as e:
                     error(f"[queue] Failed to delete .kestrel for {item.path!r}: {e}")
                     with self._lock:
@@ -900,6 +1016,9 @@ class QueueManager:
                 item.processing_start_mono = None
                 item.last_image_mono = None
                 self._throughput.start_folder()
+            # Refresh persisted queue snapshot so delete_kestrel_on_start=False
+            # for this running folder is on disk immediately.
+            self._persist_queue_state()
 
             try:
                 current_settings = load_persisted_settings()
@@ -1115,6 +1234,7 @@ class QueueManager:
                             item.processed = item.total
                         item.scene_total = scene_total
                 self._send_folder_analytics(item)
+                self._persist_queue_state()
             except Exception as exc:
                 error(f'[queue] Error processing {item.path!r}:', exc)
                 with self._lock:
@@ -1122,7 +1242,9 @@ class QueueManager:
                     item.end_time = _time_mod.time()
                     item.error = str(exc) or type(exc).__name__
                 self._send_folder_analytics(item)
+                self._persist_queue_state()
 
+        self._persist_queue_state()
         info('[queue] Run thread finished.')
 
     def _send_folder_analytics(self, item):

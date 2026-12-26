@@ -44,10 +44,10 @@ _SESSION_OWNED_SETTINGS_KEYS = frozenset({
 # frontend saves (mergeSetting, the settings dialog) carry a cached copy that
 # can predate setup, so they must not write it back.
 _ENHANCED_GPU_ENABLED_KEY = 'enhanced_gpu_enabled'
-# Recorded only by queue_manager.py at folder completion. Whole-object saves
-# from the frontend's localStorage cache would otherwise overwrite newer
-# measured rates with stale (or empty) startup snapshots.
-_PERF_SAMPLES_KEYS = frozenset({'perf_samples_gpu', 'perf_samples_cpu'})
+# Recorded only by queue_manager.py. Whole-object saves from the frontend's
+# localStorage cache would otherwise overwrite newer measured rates or
+# active queue resume snapshots with stale startup snapshots.
+_PERF_SAMPLES_KEYS = frozenset({'perf_samples_gpu', 'perf_samples_cpu', 'queue_resume_state'})
 
 
 class SettingsBridgeMixin:

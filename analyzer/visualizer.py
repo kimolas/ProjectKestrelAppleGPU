@@ -1354,10 +1354,10 @@ def main():
                 except Exception as e:
                     warn('Cache cleanup on close failed:', e)
 
-            def _cancel_analysis_wait_for_worker_and_telemetry():
-                """Cancel queue, wait for worker (sends completion telemetry), then allow HTTP to finish."""
+            def _save_and_stop_analysis_for_exit():
+                """Save remaining queue to resume on next launch, stop worker at image boundary, allow telemetry."""
                 try:
-                    _queue_manager.cancel()
+                    _queue_manager.shutdown_for_exit()
                 except Exception:
                     pass
                 try:
@@ -1371,7 +1371,7 @@ def main():
                     pass
 
             # When an analysis is running or paused, prompt the user with
-            # options to Minimize, Exit (cancel) or Cancel the close.
+            # options to Minimize, Quit & Resume Later, or Cancel the close.
             if _queue_manager.is_running or _queue_manager.is_paused:
                 try:
                     # Use native Windows MessageBox if available for a simple
@@ -1382,15 +1382,15 @@ def main():
                         MB_ICONQUESTION = 0x00000020
                         title = 'Analysis in progress'
                         if _queue_manager.is_paused:
-                            msg = 'Analysis is paused. Exit Project Kestrel? You can re-open later to resume.'
+                            msg = 'Analysis is paused. Exit Project Kestrel? Your queue and progress will be restored when you reopen.'
                         else:
-                            msg = 'Analysis is in progress. Cancel analysis and exit?'
+                            msg = 'Analysis is in progress. Exit Project Kestrel? Your queue and progress will be saved and automatically resumed when you reopen.'
                         resp = ctypes.windll.user32.MessageBoxW(0, msg, title, MB_YESNOCANCEL | MB_ICONQUESTION)
-                        # IDYES=6 -> Exit (cancel analysis and close)
+                        # IDYES=6 -> Exit (save queue for resume and close)
                         # IDNO=7  -> Minimize instead of closing
                         # IDCANCEL=2 -> Do not close
                         if resp == 6:
-                            _cancel_analysis_wait_for_worker_and_telemetry()
+                            _save_and_stop_analysis_for_exit()
                             _cleanup_preview_cache_before_exit()
                             return True
                         if resp == 7:
@@ -1402,9 +1402,9 @@ def main():
                         return False
                     else:
                         if _queue_manager.is_paused:
-                            msg = 'Analysis is paused. Exit Project Kestrel? You can re-open later to resume.'
+                            msg = 'Analysis is paused. Your queue and progress will be saved and restored when you reopen Project Kestrel.'
                         else:
-                            msg = 'Analysis is in progress. Cancel analysis and exit?'
+                            msg = 'Analysis is in progress. Your queue and progress will be saved and automatically resumed when you reopen Project Kestrel.'
                         # macOS: native NSAlert (Tk is excluded from the App
                         # Store build — its libtk8.6.dylib references a private
                         # API). Linux/source builds keep the Tk messagebox.
@@ -1412,7 +1412,7 @@ def main():
                         if sys.platform == 'darwin':
                             try:
                                 import mac_sandbox as _ms
-                                labels = ['Minimize', 'Quit Anyway', 'Cancel']
+                                labels = ['Minimize', 'Quit & Resume Later', 'Cancel']
                                 idx = _ms.run_confirm('Analysis in progress', msg, labels)
                                 choice = labels[idx] if idx is not None else 'Minimize'
                             except Exception:
@@ -1425,9 +1425,9 @@ def main():
                             res = _mb.askyesnocancel('Analysis in progress', msg)
                             root.destroy()
                             # askyesnocancel: True=Yes(quit), False=No(minimize), None=Cancel
-                            choice = {True: 'Quit Anyway', False: 'Minimize'}.get(res, 'Cancel')
-                        if choice == 'Quit Anyway':
-                            _cancel_analysis_wait_for_worker_and_telemetry()
+                            choice = {True: 'Quit & Resume Later', False: 'Minimize'}.get(res, 'Cancel')
+                        if choice == 'Quit & Resume Later':
+                            _save_and_stop_analysis_for_exit()
                             _cleanup_preview_cache_before_exit()
                             return True
                         if choice == 'Minimize':

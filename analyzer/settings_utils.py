@@ -279,6 +279,75 @@ def _sanitize_analyze_recents(value: Any, max_items: int = 8) -> list[dict]:
     return out
 
 
+def _sanitize_queue_resume_state(value: Any, max_items: int = 500) -> dict | None:
+    """Validate the persisted analysis queue snapshot used to resume across restarts."""
+    if not isinstance(value, dict):
+        return None
+    raw_items = value.get('items')
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+    items: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        if len(items) >= max_items:
+            break
+        if not isinstance(entry, dict):
+            continue
+        path = _coerce_path(entry.get('path'))
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        item_out: dict[str, Any] = {
+            'path': path,
+            'delete_kestrel_on_start': bool(entry.get('delete_kestrel_on_start', False)),
+            'skip_if_already_done': bool(entry.get('skip_if_already_done', False)),
+        }
+        raw_regions = entry.get('species_regions')
+        if isinstance(raw_regions, list):
+            regions = [str(r).strip() for r in raw_regions if isinstance(r, str) and str(r).strip()][:64]
+            if regions:
+                item_out['species_regions'] = regions
+        items.append(item_out)
+    if not items:
+        return None
+
+    def _f(key: str, default: float, lo: float, hi: float) -> float:
+        try:
+            v = float(value.get(key, default))
+            if not math.isfinite(v):
+                return default
+            return max(lo, min(hi, v))
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(float(value.get(key, default)))))
+        except (TypeError, ValueError):
+            return default
+
+    det = str(value.get('detector_name') or 'mdv5a').strip().lower()
+    if det not in ('mdv5a', 'mdv1000-cedar'):
+        det = 'mdv5a'
+    saved_at = str(value.get('saved_at_utc') or '').strip()[:32]
+    return {
+        'items': items,
+        'use_gpu': bool(value.get('use_gpu', True)),
+        'wildlife_enabled': bool(value.get('wildlife_enabled', True)),
+        'species_detection_enabled': bool(value.get('species_detection_enabled', True)),
+        'detector_name': det,
+        'detection_threshold': _f('detection_threshold', 0.15, 0.0, 1.0),
+        'scene_time_threshold': _f('scene_time_threshold', 1.0, 0.0, 3600.0),
+        'scene_break_gap_seconds': _f('scene_break_gap_seconds', 0.0, 0.0, 86400.0),
+        'mask_threshold': _f('mask_threshold', 0.5, 0.0, 1.0),
+        'max_bird_crops': _i('max_bird_crops', 10, 1, 20),
+        'parallel_prefetch': _i('parallel_prefetch', 3, 1, 5),
+        'retry_errored': bool(value.get('retry_errored', False)),
+        'was_paused': bool(value.get('was_paused', False)),
+        'saved_at_utc': saved_at,
+    }
+
+
 def _sanitize_perf_samples(value: Any, max_items: int = 50) -> list[dict]:
     """Validate the perf_samples_gpu / perf_samples_cpu lists used by the
     Analyze Folders dialog's local-rate time estimate. Each entry is a dict
@@ -793,6 +862,10 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
         out['perf_samples_gpu'] = _sanitize_perf_samples(data.get('perf_samples_gpu'), max_items=50)
     if 'perf_samples_cpu' in data:
         out['perf_samples_cpu'] = _sanitize_perf_samples(data.get('perf_samples_cpu'), max_items=50)
+    if 'queue_resume_state' in data:
+        # Always claim the key here so invalid/empty snapshots cannot fall through
+        # to _merge_forward_compatible_keys; cleaned up below when None.
+        out['queue_resume_state'] = _sanitize_queue_resume_state(data.get('queue_resume_state'))
 
     # Rewind's corner notice writes a year only when it is closed or Rewind is
     # opened. Showing the notice does not, so it comes back on the next launch.
@@ -858,6 +931,8 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
     # ``_merge_forward_compatible_keys`` copies JSON-safe values only and logs
     # any keys whose structure was unrecoverable.
     _merge_forward_compatible_keys(out, data, emit_log=emit_log)
+    if out.get('queue_resume_state') is None:
+        out.pop('queue_resume_state', None)
 
     return out
 

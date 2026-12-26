@@ -347,16 +347,31 @@
       } catch (e) { console.warn('[recents] init chain failed:', e); }
     })();
 
-    // If a queue was running before this page loaded (e.g. page refresh), re-attach the polling
+    // Auto-resume any analysis queue persisted across a quit/restart, and
+    // re-attach polling if a queue/upgrade is already active (e.g. page reload).
     (async () => {
       try {
         // The bridge is injected after load; without this wait the re-attach
         // silently missed a running queue / upgrade on a page reload.
         if (typeof waitForPywebview === 'function') await waitForPywebview();
+        let resumedInfo = null;
+        if (window.pywebview?.api?.resume_persisted_queue) {
+          try { resumedInfo = await window.pywebview.api.resume_persisted_queue(); } catch (_) { }
+        }
         const status = await apiGetQueueStatus();
         if (status && ((status.items || []).length > 0 || (status.upgrades || []).length > 0)) {
           renderQueuePanel(status);
-          if (status.running || (status.upgrades || []).some(u => u.status === 'running')) startPollingQueue();
+          const hasActive = status.running
+            || status.paused
+            || (status.items || []).some(i => i.status === 'running' || i.status === 'pending')
+            || (status.upgrades || []).some(u => u.status === 'running');
+          if (hasActive) startPollingQueue();
+        }
+        if (resumedInfo && resumedInfo.resumed && resumedInfo.count > 0 && typeof showToast === 'function') {
+          const msg = resumedInfo.paused
+            ? T.n(resumedInfo.count, 'Restored paused analysis queue ({n} folder)', 'Restored paused analysis queue ({n} folders)')
+            : T.n(resumedInfo.count, 'Resumed analysis queue ({n} folder)', 'Resumed analysis queue ({n} folders)');
+          showToast(msg, 4500);
         }
       } catch (_) { }
       try {
