@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 import csv
+import ctypes
 import os
 import shutil
 import sys
@@ -323,6 +324,115 @@ class _ThroughputTracker:
         return w_dt / w_imgs
 
 
+class _SleepInhibitor:
+    """Prevent OS idle sleep (while allowing display sleep) during active analysis.
+
+    - macOS: native IOKit ``PreventUserIdleSystemSleep`` assertion (exact
+      equivalent of ``caffeinate -i``, zero subprocesses, kernel-released on crash).
+    - Windows: ``SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)``.
+    - Thread-safe, idempotent, and failsafe (never raises or blocks analysis).
+    """
+
+    _MAC_ASSERTION_TYPE = b"PreventUserIdleSystemSleep"
+    _MAC_ASSERTION_NAME = b"Project Kestrel photo analysis"
+    _MAC_ASSERTION_LEVEL_ON = 255
+    _CF_UTF8 = 0x08000100
+    _WIN_ES_CONTINUOUS = 0x80000000
+    _WIN_ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __init__(self, platform: str | None = None):
+        self._platform = platform if platform is not None else sys.platform
+        self._lock = threading.Lock()
+        self._active = False
+        self._mac_assertion_id: int | None = None
+        self._mac_cf = None
+        self._mac_iokit = None
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def _load_mac_libs(self):
+        if self._mac_cf is not None and self._mac_iokit is not None:
+            return self._mac_cf, self._mac_iokit
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        iokit.IOPMAssertionCreateWithName.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        iokit.IOPMAssertionCreateWithName.restype = ctypes.c_int32
+        iokit.IOPMAssertionRelease.argtypes = [ctypes.c_uint32]
+        iokit.IOPMAssertionRelease.restype = ctypes.c_int32
+        self._mac_cf = cf
+        self._mac_iokit = iokit
+        return cf, iokit
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._active:
+                return True
+            try:
+                if self._platform == 'darwin':
+                    cf, iokit = self._load_mac_libs()
+                    atype = cf.CFStringCreateWithCString(None, self._MAC_ASSERTION_TYPE, self._CF_UTF8)
+                    aname = cf.CFStringCreateWithCString(None, self._MAC_ASSERTION_NAME, self._CF_UTF8)
+                    try:
+                        if not atype or not aname:
+                            return False
+                        aid = ctypes.c_uint32(0)
+                        rc = iokit.IOPMAssertionCreateWithName(
+                            atype, self._MAC_ASSERTION_LEVEL_ON, aname, ctypes.byref(aid),
+                        )
+                    finally:
+                        if atype:
+                            cf.CFRelease(atype)
+                        if aname:
+                            cf.CFRelease(aname)
+                    if rc == 0:
+                        self._mac_assertion_id = int(aid.value)
+                        self._active = True
+                        debug(f'[queue] Prevent-sleep assertion acquired (id={self._mac_assertion_id})')
+                        return True
+                    warn(f'[queue] Prevent-sleep assertion unavailable (IOKit rc={rc})')
+                    return False
+                if self._platform.startswith('win'):
+                    res = ctypes.windll.kernel32.SetThreadExecutionState(
+                        self._WIN_ES_CONTINUOUS | self._WIN_ES_SYSTEM_REQUIRED
+                    )
+                    if res:
+                        self._active = True
+                        debug('[queue] Prevent-sleep state acquired (Windows)')
+                        return True
+                    return False
+            except Exception as exc:
+                warn(f'[queue] Could not acquire prevent-sleep assertion: {exc}')
+            return False
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._active:
+                return
+            try:
+                if self._platform == 'darwin' and self._mac_assertion_id is not None:
+                    _, iokit = self._load_mac_libs()
+                    iokit.IOPMAssertionRelease(ctypes.c_uint32(self._mac_assertion_id))
+                    debug(f'[queue] Prevent-sleep assertion released (id={self._mac_assertion_id})')
+                    self._mac_assertion_id = None
+                elif self._platform.startswith('win'):
+                    ctypes.windll.kernel32.SetThreadExecutionState(self._WIN_ES_CONTINUOUS)
+                    debug('[queue] Prevent-sleep state released (Windows)')
+            except Exception as exc:
+                warn(f'[queue] Could not release prevent-sleep assertion: {exc}')
+            finally:
+                self._active = False
+                self._mac_assertion_id = None
+
+
 class _QueueItem:
     __slots__ = ('path', 'name', 'status', 'processed', 'total', 'error',
                  'start_time', 'end_time', 'paused_duration', 'pause_start_time',
@@ -460,6 +570,8 @@ class QueueManager:
         # True while stopping the worker for an app quit (preserve queue_resume_state
         # instead of clearing it like an explicit user cancel).
         self._shutting_down_for_exit: bool = False
+        # Prevent idle OS sleep (allowing display sleep) while analysis runs.
+        self._sleep_inhibitor = _SleepInhibitor()
 
     def _active_now(self) -> float:
         """Monotonic active-compute clock that freezes while the queue is paused."""
@@ -564,6 +676,7 @@ class QueueManager:
                 'live_secs_per_image': round(live_spi, 4) if live_spi is not None else None,
                 'live_images_per_sec': round(1.0 / live_spi, 2) if live_spi and live_spi > 0 else None,
                 'fallback_secs_per_image': round(fb_spi, 4) if fb_spi is not None else None,
+                'keeping_awake': self._sleep_inhibitor.active,
             }
 
     def _gpu_mode(self):
@@ -781,6 +894,7 @@ class QueueManager:
             running = next((it for it in self._items if it.status == 'running'), None)
             if running is not None and running.pause_start_time is None:
                 running.pause_start_time = _time_mod.time()
+        self._sleep_inhibitor.release()
         self._persist_queue_state(was_paused=True)
         return {'success': True, 'paused': True}
 
@@ -793,7 +907,10 @@ class QueueManager:
             if running is not None and running.pause_start_time is not None:
                 running.paused_duration += _time_mod.time() - running.pause_start_time
                 running.pause_start_time = None
+            should_keep_awake = self.is_running and any(it.status in ('running', 'pending') for it in self._items)
         self._pause_event.set()
+        if should_keep_awake:
+            self._sleep_inhibitor.acquire()
         self._persist_queue_state(was_paused=False)
         return {'success': True, 'paused': False}
 
@@ -802,6 +919,7 @@ class QueueManager:
             self._shutting_down_for_exit = False
         self._cancel_event.set()
         self._pause_event.set()
+        self._sleep_inhibitor.release()
         with self._lock:
             if self._pause_started_mono is not None:
                 self._paused_total_mono += max(0.0, _time_mod.monotonic() - self._pause_started_mono)
@@ -843,6 +961,7 @@ class QueueManager:
             save_persisted_settings(settings)
         except Exception as exc:
             warn(f'[queue] Failed to save queue state on exit: {exc}')
+        self._sleep_inhibitor.release()
         self._cancel_event.set()
         self._pause_event.set()
         return {'success': True, 'saved_count': len(snapshot['items']) if snapshot else 0}
@@ -895,6 +1014,7 @@ class QueueManager:
                     self._set_pending_msg('')
                     self._run_loop()
         finally:
+            self._sleep_inhibitor.release()
             with self._lock:
                 if self._thread is threading.current_thread():
                     self._worker_claimed = False
@@ -926,7 +1046,10 @@ class QueueManager:
 
         while not self._cancel_event.is_set():
             # Respect pause even before starting the very first item (e.g. when
-            # restoring a queue that was paused before quitting).
+            # restoring a queue that was paused before quitting). Release the
+            # sleep assertion while paused so the system may sleep normally.
+            if not self._pause_event.is_set():
+                self._sleep_inhibitor.release()
             while not self._pause_event.is_set() and not self._cancel_event.is_set():
                 self._pause_event.wait(timeout=0.25)
             if self._cancel_event.is_set():
@@ -934,6 +1057,7 @@ class QueueManager:
             item = self._take_next_pending()
             if item is None:
                 break
+            self._sleep_inhibitor.acquire()
 
             # The GPU was lost earlier in this process: it cannot come back
             # without a restart, so don't start more work on a dead device.
