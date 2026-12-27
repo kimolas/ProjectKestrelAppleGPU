@@ -403,7 +403,7 @@ def _find_first_image(folder: str) -> str | None:
         for name in os.listdir(folder)
         if os.path.isfile(os.path.join(folder, name))
     ]
-    files = select_camera_images(entries)
+    files = select_camera_images(entries, folder=folder)
     files.sort()
     if not files:
         return None

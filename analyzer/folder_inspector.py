@@ -76,7 +76,7 @@ def list_images_in_folder(folder: str) -> list:
             name for name in os.listdir(folder)
             if os.path.isfile(os.path.join(folder, name))
         ]
-        files = select_camera_images(entries)
+        files = select_camera_images(entries, folder=folder)
         files.sort()
         return files
     except Exception as e:
@@ -151,7 +151,7 @@ def scan_folder_images(folder: str) -> tuple[list[tuple[str, int]], str]:
     except Exception as e:  # pragma: no cover - defensive
         return [], f'{type(e).__name__}: {e}'
 
-    names = select_camera_images(list(sizes.keys()))
+    names = select_camera_images(list(sizes.keys()), folder=folder)
     names.sort()
     return [(n, sizes[n]) for n in names], ''
 

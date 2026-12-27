@@ -119,20 +119,30 @@ def is_supported_image_file(name: str, allowed_exts: Iterable[str]) -> bool:
     return name[dot:].lower() in allowed_exts
 
 
-def select_camera_images(names: Iterable[str]) -> list[str]:
+def select_camera_images(
+    names: Iterable[str],
+    folder: str | os.PathLike[str] | None = None,
+) -> list[str]:
     """Pick the canonical set of camera images from a directory listing.
 
-    Prefers RAW originals over JPEG companions: if both ``IMG_0001.CR3`` and
-    ``IMG_0001.JPG`` are present, the JPEG is dropped as a redundant in-camera
-    sidecar. JPEGs (and other JPEG-family formats such as PNG / TIFF) that
-    have no same-stem RAW partner are kept so mixed RAW+JPG/JPG-only shoots
-    are not silently truncated.
+    Prefers RAW originals over paired JPEG companions: if both ``IMG_0001.ARW``
+    and ``IMG_0001.JPG`` are present and represent the same capture, the JPEG
+    is combined with its RAW and excluded from standalone analysis/display.
+    JPEGs (and other JPEG-family formats such as PNG / TIFF) that have no
+    compatible RAW partner — including same-stem JPEGs whose EXIF metadata
+    conflicts with the RAW — are kept as standalone images.
 
-    Stem matching is case-insensitive to handle Windows / macOS case-
-    folding filesystems where ``IMG_0001.CR3`` and ``img_0001.jpg`` refer
-    to the same capture. Hidden / AppleDouble files are filtered via
-    :func:`is_supported_image_file`.
+    When ``folder`` is provided, candidate RAW+JPEG pairs (both exact stem
+    matches and copy-disambiguated stems like ``DSC05086(1).ARW`` +
+    ``DSC05086.jpg``) are verified via lightweight header-only EXIF metadata
+    comparison (:func:`kestrel_analyzer.raw_jpeg_pair.resolve_raw_jpeg_pairs`).
+    When ``folder`` is omitted, falls back to case-insensitive exact-stem
+    pairing for filename-only callers.
+
+    Hidden / AppleDouble files are filtered via :func:`is_supported_image_file`.
     """
+    from .raw_jpeg_pair import resolve_raw_jpeg_pairs
+
     raw_names: list[str] = []
     jpeg_names: list[str] = []
     for name in names:
@@ -140,12 +150,18 @@ def select_camera_images(names: Iterable[str]) -> list[str]:
             raw_names.append(name)
         elif is_supported_image_file(name, JPEG_EXTENSIONS):
             jpeg_names.append(name)
-    raw_stems = {os.path.splitext(n)[0].lower() for n in raw_names}
-    orphan_jpegs = [
-        n for n in jpeg_names
-        if os.path.splitext(n)[0].lower() not in raw_stems
-    ]
-    return raw_names + orphan_jpegs
+
+    if not raw_names or not jpeg_names:
+        return raw_names + jpeg_names
+
+    _, jpeg_to_raw = resolve_raw_jpeg_pairs(
+        raw_names + jpeg_names,
+        folder=folder,
+        raw_extensions=RAW_EXTENSIONS,
+        jpeg_extensions=JPEG_EXTENSIONS,
+    )
+    unpaired_jpegs = [n for n in jpeg_names if n not in jpeg_to_raw]
+    return raw_names + unpaired_jpegs
 
 
 DATABASE_NAME = "kestrel_database.csv"

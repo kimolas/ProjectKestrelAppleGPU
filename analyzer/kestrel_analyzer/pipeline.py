@@ -1284,7 +1284,7 @@ class AnalysisPipeline:
                         # Present but unmeasurable — keep it, size unknown, so
                         # it is still analysed rather than silently dropped.
                         disk_sizes[_entry.name] = -1
-            files = select_camera_images(list(disk_sizes.keys()))
+            files = select_camera_images(list(disk_sizes.keys()), folder=folder)
             files.sort()
             if not files:
                 if status_cb:
@@ -1337,6 +1337,37 @@ class AnalysisPipeline:
             if smart_search_enabled or os.path.isdir(siglip.store_dir(kestrel_dir, siglip.FRAME_SLOT)):
                 frame_store = siglip.open_store(kestrel_dir, slot=siglip.FRAME_SLOT, log_path=self._log_path)
             _all_stores = [st for st in (emb_store, sig_crop_store, frame_store) if st is not None]
+
+            # If a previously analysed JPEG now has a metadata-compatible RAW
+            # partner in the same folder, retire the superseded JPEG row so
+            # only the RAW is kept in the database and displayed in the UI.
+            if not database.empty and "filename" in database.columns:
+                from .raw_jpeg_pair import resolve_raw_jpeg_pairs
+
+                _, _paired_jpeg_to_raw = resolve_raw_jpeg_pairs(
+                    list(disk_sizes.keys()), folder=folder
+                )
+                if _paired_jpeg_to_raw:
+                    _paired_jpegs = set(_paired_jpeg_to_raw.keys())
+                    _paired_mask = database["filename"].astype(str).isin(_paired_jpegs)
+                    if bool(_paired_mask.any()):
+                        _dropped_jpegs = [
+                            str(fn)
+                            for fn in database.loc[_paired_mask, "filename"].values
+                        ]
+                        database = database.loc[~_paired_mask].copy()
+                        self._save_database_soft(database, db_path, "paired_jpeg_prune")
+                        for _st in _all_stores:
+                            _st.remove(_dropped_jpegs)
+                        log_event(
+                            self._log_path,
+                            {
+                                "level": "info",
+                                "event": "paired_jpeg_rows_pruned",
+                                "folder": folder,
+                                "count": len(_dropped_jpegs),
+                            },
+                        )
 
             # When retrying errored images, capture each errored row's previously-
             # computed values BEFORE dropping it. Many errors hit during detection

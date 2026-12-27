@@ -1289,6 +1289,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                     data = f.read()
 
             self._track_cache_root(parent_folder)
+            data = self._filter_paired_jpeg_rows_from_csv(parent_folder, data)
             self._refresh_bird_links_async(kestrel_dir)
             self._queue_stats_backfill(parent_folder, kestrel_dir)
             return {
@@ -1901,6 +1902,14 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 lambda fn: self._photo_still_in_folder(root_dir, fn)
             )
             survivors = survivors.loc[still_here]
+        if not survivors.empty:
+            superseded_jpegs = self._paired_jpegs_for_filenames(
+                root_dir, list(known) + list(survivors['filename'].astype(str)), known
+            )
+            if superseded_jpegs:
+                survivors = survivors.loc[
+                    ~survivors['filename'].astype(str).isin(superseded_jpegs)
+                ]
         if survivors.empty:
             return csv_content
 
@@ -7148,33 +7157,172 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             return matches[0]
         return None
 
+    @staticmethod
+    def _paired_jpegs_for_filenames(root_dir: str, filenames, active_raws: set[str]) -> set[str]:
+        """Return JPEG filenames in ``filenames`` paired with a RAW in ``active_raws``."""
+        has_raw = False
+        has_jpg = False
+        jpg_exts = {str(e).lower() for e in (_JPEG_EXTENSIONS or [])}
+        for fn in filenames:
+            ext = os.path.splitext(str(fn))[1].lower()
+            if ext in _RAW_EXTENSION_SET:
+                has_raw = True
+            elif ext in jpg_exts:
+                has_jpg = True
+            if has_raw and has_jpg:
+                break
+        if not (has_raw and has_jpg):
+            return set()
+        try:
+            try:
+                from kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs
+            except ImportError:
+                from analyzer.kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs  # type: ignore[no-redef]
+            folder = root_dir if (root_dir and os.path.isdir(root_dir)) else None
+            _, jpeg_to_raw = resolve_raw_jpeg_pairs(filenames, folder=folder)
+            return {
+                j for j, r in jpeg_to_raw.items()
+                if r in active_raws
+            }
+        except Exception as exc:
+            warn(f'[API] paired RAW+JPEG filter skipped: {exc}')
+            return set()
+
+    def _filter_paired_jpeg_rows_from_csv(self, root_dir: str, csv_text: str) -> str:
+        """Hide paired JPEG rows when their metadata-matched RAW is also in the CSV.
+
+        Ensures already-analysed folders that contain both a RAW row and its
+        paired JPEG row (e.g. ``DSC05086(1).ARW`` + ``DSC05086.jpg``) display
+        only the RAW in the UI.
+        """
+        if not csv_text or '\n' not in csv_text:
+            return csv_text
+        try:
+            df = self._parse_csv_text_faithfully(csv_text)
+        except Exception:
+            return csv_text
+        if df.empty or 'filename' not in df.columns:
+            return csv_text
+        names = [str(x) for x in df['filename'].values]
+        paired_jpegs = self._paired_jpegs_for_filenames(root_dir, names, set(names))
+        if not paired_jpegs:
+            return csv_text
+        filtered = df.loc[~df['filename'].astype(str).isin(paired_jpegs)]
+        if len(filtered) == len(df):
+            return csv_text
+        return filtered.to_csv(index=False, lineterminator='\r\n')
+
     def _find_companion_files(self, root_path: str, filename: str,
                               dir_index: dict | None = None) -> list[str]:
-        """Find configured companion files (XMP + JPEG variants) for an image.
+        """Find configured companion files (XMP + metadata-paired JPEG variants).
 
         ``dir_index`` is an optional pre-built listing from
         ``_build_dir_index``. Without it this lists the directory once per
         call; batch callers should build the index once and pass it in.
 
-        Every on-disk extension-case variant of a companion is included
-        (``.xmp`` and ``.XMP`` are two files on a case-sensitive filesystem).
-        A sidecar whose stem differs only by case belongs to the other main
-        file and is left behind. The main file itself is skipped even when
-        its spelling differs only by case.
+        * Sidecar extensions (``.xmp``) follow exact-stem / ``filename + ext``
+          matching across extension-case variants.
+        * Paired JPEG/raster companions are attached ONLY to RAW originals and
+          verified for metadata compatibility via
+          :func:`kestrel_analyzer.raw_jpeg_pair.find_paired_jpegs_for_raw`, so
+          paired JPEGs automatically follow their RAW (reject, undo, favorites
+          copy/move) while unrelated same-stem JPEGs whose metadata conflicts
+          are left untouched.
         """
         companions: list[str] = []
         seen: set[str] = set()
         filename_key = str(filename or '').lower()
         index = self._build_dir_index(root_path) if dir_index is None else dir_index
+        jpg_ext_set = set(_normalize_extensions(_JPEG_EXTENSIONS or []))
+        sidecar_exts = [e for e in self._culling_companion_extensions if e not in jpg_ext_set]
+        image_comp_exts = [e for e in self._culling_companion_extensions if e in jpg_ext_set]
 
-        for ext in self._culling_companion_extensions:
+        def _add(name: str) -> None:
+            if name.lower() == filename_key or name in seen:
+                return
+            seen.add(name)
+            companions.append(name)
+
+        # 1. Always collect non-image sidecars (e.g. .xmp / .XMP) for this file.
+        for ext in sidecar_exts:
             for companion in self._find_sidecar_matches(
                 root_path, filename, ext, dir_index=index
             ):
-                if companion.lower() == filename_key or companion in seen:
-                    continue
-                seen.add(companion)
-                companions.append(companion)
+                _add(companion)
+
+        # 2. Attach metadata-paired JPEG companions to RAW originals.
+        file_ext = os.path.splitext(str(filename or ''))[1].lower()
+        if image_comp_exts and file_ext in _RAW_EXTENSION_SET:
+            try:
+                try:
+                    from kestrel_analyzer.raw_jpeg_pair import (
+                        are_metadata_compatible,
+                        exact_stem,
+                        find_paired_jpegs_for_raw,
+                        read_pair_metadata,
+                    )
+                except ImportError:
+                    from analyzer.kestrel_analyzer.raw_jpeg_pair import (  # type: ignore[no-redef]
+                        are_metadata_compatible,
+                        exact_stem,
+                        find_paired_jpegs_for_raw,
+                        read_pair_metadata,
+                    )
+            except ImportError:
+                find_paired_jpegs_for_raw = None  # type: ignore[assignment]
+
+            folder_for_meta = root_path if (root_path and os.path.isdir(root_path)) else None
+            paired_jpegs: list[str] = []
+
+            if (
+                find_paired_jpegs_for_raw is not None
+                and isinstance(index, self._DirIndex)
+                and index.names is not None
+            ):
+                paired_jpegs = find_paired_jpegs_for_raw(
+                    folder_for_meta,
+                    filename,
+                    index.names,
+                    raw_extensions=_RAW_EXTENSIONS,
+                    jpeg_extensions=image_comp_exts,
+                )
+            else:
+                # Fallback when listdir failed or a plain dict dir_index was passed.
+                raw_path = os.path.join(folder_for_meta, filename) if folder_for_meta else ''
+                raw_meta = (
+                    read_pair_metadata(raw_path)
+                    if (find_paired_jpegs_for_raw is not None and raw_path and os.path.isfile(raw_path))
+                    else None
+                )
+                for ext in image_comp_exts:
+                    for candidate in self._find_sidecar_matches(
+                        root_path, filename, ext, dir_index=index
+                    ):
+                        if candidate.lower() == filename_key:
+                            continue
+                        if raw_meta is not None and folder_for_meta:
+                            cand_path = os.path.join(folder_for_meta, candidate)
+                            if os.path.isfile(cand_path):
+                                if not are_metadata_compatible(
+                                    raw_meta,
+                                    read_pair_metadata(cand_path),
+                                    require_confirmation=False,
+                                ):
+                                    continue
+                        paired_jpegs.append(candidate)
+
+            raw_stem_l = os.path.splitext(str(filename or ''))[0].lower()
+            for pjpg in paired_jpegs:
+                _add(pjpg)
+                # If a copy-suffix paired JPEG has a different stem (e.g.
+                # DSC05086.jpg paired with DSC05086(1).ARW), bring along its
+                # own .xmp sidecars too.
+                if os.path.splitext(pjpg)[0].lower() != raw_stem_l:
+                    for ext in sidecar_exts:
+                        for jxmp in self._find_sidecar_matches(
+                            root_path, pjpg, ext, dir_index=index
+                        ):
+                            _add(jxmp)
 
         return companions
 
@@ -7201,6 +7349,10 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             if not regular_file_in_root(src, root_path):
                 warn(f'[reject] skipped symlink or out-of-folder file: {real_name}')
                 return False, moved_files, [{'filename': filename, 'reason': UNJAILED_REASON}]
+            # Resolve metadata-paired companions BEFORE moving the main file
+            # out of root_path so EXIF headers can be compared while both files
+            # are still present in the source directory.
+            companion_files = self._find_companion_files(root_path, real_name, dir_index=dir_index)
             # Never overwrite a file already in the reject folder: camera
             # filenames recur (a second IMG_0001.CR3 after an SD-card reformat).
             # An identical copy already there only completes the move.
@@ -7213,7 +7365,6 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             warn(f'[reject] Failed to move {filename}: {e}')
             return False, moved_files, [{'filename': filename, 'reason': type(e).__name__}]
 
-        companion_files = self._find_companion_files(root_path, real_name, dir_index=dir_index)
         if companion_files:
             for companion in companion_files:
                 companion_src = os.path.join(root_path, companion)
@@ -7459,6 +7610,9 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         try:
             if not os.path.exists(src):
                 return False, restored_files, [{'filename': filename, 'reason': 'not found in rejects'}]
+            # Resolve metadata-paired companions BEFORE moving the main file
+            # out of reject_dir so EXIF headers can be compared on disk.
+            companion_files = self._find_companion_files(reject_dir, real_name, dir_index=dir_index)
             # Never overwrite a file the user re-added to the shoot folder.
             _move_unless_conflict(src, dst)
             restored_files.append(real_name)
@@ -7469,7 +7623,6 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             warn(f'[reject-undo] Failed to restore {filename}: {e}')
             return False, restored_files, [{'filename': filename, 'reason': type(e).__name__}]
 
-        companion_files = self._find_companion_files(reject_dir, real_name, dir_index=dir_index)
         if companion_files:
             for companion in companion_files:
                 companion_src = os.path.join(reject_dir, companion)

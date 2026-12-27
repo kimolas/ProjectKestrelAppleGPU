@@ -903,7 +903,25 @@ def write_xmp_metadata(
         fingerprints = _load_xmp_fingerprints(root_real)
         species_names = _species_name_map(species_language)
 
-        for entry in (image_data or []):
+        # Resolve paired companion JPEGs for any RAW entries so XMP ratings /
+        # labels (and optional JPEG embedding) follow the associated RAW.
+        from kestrel_analyzer.config import RAW_EXTENSIONS as _RAW_EXTENSIONS, is_supported_image_file as _is_supported
+        from kestrel_analyzer.raw_jpeg_pair import find_paired_jpegs_for_raw
+
+        _entries_list = list(image_data or [])
+        _has_any_raw = any(
+            _is_supported(str((e or {}).get('filename', '')).strip(), _RAW_EXTENSIONS)
+            for e in _entries_list
+            if isinstance(e, dict)
+        )
+        _root_dir_entries: list[str] = []
+        if _has_any_raw:
+            try:
+                _root_dir_entries = os.listdir(root_real)
+            except OSError:
+                _root_dir_entries = []
+
+        for entry in _entries_list:
             try:
                 filename = str(entry.get('filename', '')).strip()
                 if not filename:
@@ -1043,6 +1061,81 @@ def write_xmp_metadata(
 
                 written += 1
                 info(f'[metadata] write_xmp: wrote {xmp_path}')
+
+                # Propagate ratings/labels/keywords to metadata-paired JPEG
+                # companions of this RAW (if any): embed into the JPEG when
+                # embed_jpeg is enabled, and write a companion .xmp sidecar if
+                # the paired JPEG uses a different copy-suffix stem (e.g.
+                # DSC05086(1).ARW <-> DSC05086.jpg).
+                if _root_dir_entries and _is_supported(filename, _RAW_EXTENSIONS):
+                    paired_jpegs = find_paired_jpegs_for_raw(
+                        root_real, filename, _root_dir_entries
+                    )
+                    for paired_jpg in paired_jpegs:
+                        p_img = _safe_sidecar_path(root_real, paired_jpg)
+                        if p_img is None:
+                            continue
+                        p_xmp = _xmp_path_under_root(root_real, p_img)
+                        p_diff_stem = (p_xmp is not None and p_xmp != xmp_path)
+                        if p_diff_stem and p_xmp is not None:
+                            p_xmp_name = os.path.basename(p_xmp)
+                            if os.path.exists(p_xmp) and not _safe_to_overwrite_xmp(p_xmp, p_xmp_name, fingerprints):
+                                if not overwrite_external:
+                                    skipped_conflicts.append(p_xmp_name)
+                                    warn(f'[metadata] write_xmp: skipping external/modified companion XMP {p_xmp}')
+                                    continue
+                        if embed_jpeg and _is_jpeg(paired_jpg):
+                            if os.path.lexists(p_img) and not regular_file_in_root(p_img, root_real):
+                                embed_errors.append(f'{paired_jpg}: rejected (symlink or outside the folder)')
+                                warn(f'[metadata][security] embed_jpeg refused a symlink or out-of-root companion: {paired_jpg!r}')
+                            elif os.path.isfile(p_img):
+                                try:
+                                    _embed_xmp_in_jpeg(
+                                        p_img,
+                                        rating=rating,
+                                        label=label,
+                                        cull_status=cull_status,
+                                        filename=paired_jpg,
+                                        species=species,
+                                        family=family,
+                                        quality_score=quality_score,
+                                        fields=field_flags,
+                                        favorite=favorite,
+                                        species_hierarchy=species_hierarchy,
+                                        species_top_level=species_top_level,
+                                        species_label=species_label,
+                                        best=best,
+                                    )
+                                    embedded += 1
+                                    info(f'[metadata] embed_jpeg: embedded XMP into paired companion {paired_jpg}')
+                                except Exception as embed_err:
+                                    embed_errors.append(f'{paired_jpg}: {embed_err}')
+                                    warn(f'[metadata] embed_jpeg: failed for paired companion {paired_jpg}: {embed_err}')
+                        if p_diff_stem and p_xmp is not None:
+                            p_xmp_name = os.path.basename(p_xmp)
+                            p_xmp_content = _build_xmp_packet(
+                                rating=rating,
+                                label=label,
+                                cull_status=cull_status,
+                                filename=paired_jpg,
+                                species=species,
+                                family=family,
+                                quality_score=quality_score,
+                                fields=field_flags,
+                                favorite=favorite,
+                                species_hierarchy=species_hierarchy,
+                                species_top_level=species_top_level,
+                                species_label=species_label,
+                                best=best,
+                            )
+                            _write_text_atomic(p_xmp, p_xmp_content)
+                            p_digest = _file_sha256(p_xmp)
+                            if p_digest is not None:
+                                fingerprints[p_xmp_name] = p_digest
+                            else:
+                                fingerprints.pop(p_xmp_name, None)
+                            written += 1
+                            info(f'[metadata] write_xmp: wrote paired companion {p_xmp}')
 
             except Exception as entry_err:
                 errors.append(f'{entry.get("filename", "?")}: {entry_err}')

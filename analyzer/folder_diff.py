@@ -259,6 +259,28 @@ def compute_folder_diff(root: str, scan_subfolders: bool = True) -> dict:
                     {"filename": name, "stored": size, "disk": disk}
                 )
 
+    # A database row for a JPEG that is STILL on disk and now paired with a
+    # metadata-compatible RAW in ``disk_sizes`` is superseded by its RAW, not
+    # deleted. Avoid flagging it as missing/deleted in the repair UI.
+    if raw_missing:
+        on_disk_candidates = [
+            name for name, _ in raw_missing
+            if os.path.isfile(os.path.join(root, name))
+        ]
+        if on_disk_candidates:
+            from kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs
+
+            _, paired_j2r = resolve_raw_jpeg_pairs(
+                list(disk_sizes.keys()) + on_disk_candidates, folder=root
+            )
+            superseded_jpegs = {
+                j for j, r in paired_j2r.items() if r in disk_sizes
+            }
+            if superseded_jpegs:
+                raw_missing = [
+                    (n, s) for n, s in raw_missing if n not in superseded_jpegs
+                ]
+
     raw_new: List[tuple] = [
         (name, size) for name, size in entries if name not in db_sizes
     ]
