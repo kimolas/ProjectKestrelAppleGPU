@@ -25,6 +25,9 @@ from kestrel_analyzer.raw_jpeg_pair import (
     are_metadata_compatible,
     clear_metadata_cache,
     find_paired_jpegs_for_raw,
+    merge_cull_decision,
+    merge_paired_dataframe_rows,
+    merge_paired_scenedata,
     read_pair_metadata,
     resolve_raw_jpeg_pairs,
 )
@@ -449,3 +452,135 @@ class TestDownstreamActionsFollowARW:
         # Embedded into the two paired JPEGs only — NOT the mismatched DSC07777.jpg
         assert sorted(embedded_calls) == ["DSC04337.jpg", "DSC05086.jpg"]
         assert res["embedded"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Auto-keep merge for previously analyzed folders with differing RAW/JPEG tags
+# ---------------------------------------------------------------------------
+
+class TestAutoKeepTagMerge:
+    def test_merge_cull_decision_auto_keeps_when_either_accepted(self):
+        # JPEG accepted + RAW rejected -> auto-keep accept (JPEG origin)
+        assert merge_cull_decision("reject", "manual", "accept", "verified") == ("accept", "verified")
+        assert merge_cull_decision("reject", "auto", "accept", "auto") == ("accept", "auto")
+        # RAW accepted + JPEG rejected -> auto-keep accept (RAW origin)
+        assert merge_cull_decision("accept", "manual", "reject", "manual") == ("accept", "manual")
+        # One untagged + other accepted -> auto-keep accept
+        assert merge_cull_decision("", "", "accept", "manual") == ("accept", "manual")
+        assert merge_cull_decision("accept", "verified", "", "") == ("accept", "verified")
+        # Both accepted -> strongest origin wins (manual > verified > auto)
+        assert merge_cull_decision("accept", "verified", "accept", "manual") == ("accept", "manual")
+        # Neither accepted, at least one rejected -> reject with strongest origin
+        assert merge_cull_decision("reject", "auto", "reject", "manual") == ("reject", "manual")
+        assert merge_cull_decision("", "", "reject", "verified") == ("reject", "verified")
+        # Both untagged
+        assert merge_cull_decision("", "", "", "") == ("", "")
+
+    def test_read_csv_merges_auto_keep_favorite_and_rating_from_paired_jpeg(self, api, tmp_path):
+        import json
+
+        # Pair 1: ARW rejected, JPEG accepted + favorited + 5-star in scenedata
+        _write_arw(tmp_path / "DSC04001.ARW", dt_original="2023:04:08 10:00:01")
+        _write_jpg(tmp_path / "DSC04001.jpg", dt_original="2023:04:08 10:00:01")
+        # Pair 2: ARW accepted (manual), JPEG rejected
+        _write_arw(tmp_path / "DSC04002(1).ARW", dt_original="2023:04:08 10:01:01")
+        _write_jpg(tmp_path / "DSC04002.jpg", dt_original="2023:04:08 10:01:00")
+        # Pair 3: Both rejected
+        _write_arw(tmp_path / "DSC04003.ARW", dt_original="2023:04:08 10:02:01")
+        _write_jpg(tmp_path / "DSC04003.jpg", dt_original="2023:04:08 10:02:01")
+
+        kdir = tmp_path / ".kestrel"
+        kdir.mkdir()
+        (kdir / "kestrel_database.csv").write_text(
+            "\r\n".join([
+                "filename,species,culled,culled_origin,favorite,best",
+                "DSC04001.ARW,Bald Eagle,reject,manual,,",
+                "DSC04001.jpg,Bald Eagle,accept,verified,1,1",
+                "DSC04002(1).ARW,Osprey,accept,manual,,",
+                "DSC04002.jpg,Osprey,reject,manual,,",
+                "DSC04003.ARW,Crow,reject,auto,,",
+                "DSC04003.jpg,Crow,reject,manual,,",
+            ]) + "\r\n",
+            encoding="utf-8",
+        )
+        (kdir / "kestrel_scenedata.json").write_text(
+            json.dumps({
+                "version": "2.0",
+                "image_ratings": {
+                    "DSC04001.ARW": 2,
+                    "DSC04001.jpg": 5,
+                    "DSC04002.jpg": 4,
+                },
+                "scenes": {
+                    "1": {"scene_id": "1", "image_filenames": ["DSC04001.ARW", "DSC04001.jpg"]},
+                    "2": {"scene_id": "2", "image_filenames": ["DSC04002(1).ARW"]},
+                    "3": {"scene_id": "3", "image_filenames": ["DSC04002.jpg"]},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        res = api.read_kestrel_csv(str(tmp_path))
+        assert res["success"] is True
+        by_name = {r["filename"]: r for r in csv.DictReader(io.StringIO(res["data"]))}
+        assert sorted(by_name.keys()) == ["DSC04001.ARW", "DSC04002(1).ARW", "DSC04003.ARW"]
+
+        # Pair 1: JPEG's accept + favorite + best win over ARW's reject
+        assert by_name["DSC04001.ARW"]["culled"] == "accept"
+        assert by_name["DSC04001.ARW"]["culled_origin"] == "verified"
+        assert by_name["DSC04001.ARW"]["favorite"] == "1"
+        assert by_name["DSC04001.ARW"]["best"] == "1"
+
+        # Pair 2: ARW's accept wins over JPEG's reject
+        assert by_name["DSC04002(1).ARW"]["culled"] == "accept"
+        assert by_name["DSC04002(1).ARW"]["culled_origin"] == "manual"
+
+        # Pair 3: Both rejected -> reject with strongest origin (manual)
+        assert by_name["DSC04003.ARW"]["culled"] == "reject"
+        assert by_name["DSC04003.ARW"]["culled_origin"] == "manual"
+
+        # Scenedata: higher rating (5) carried onto DSC04001.ARW, rating 4 carried onto DSC04002(1).ARW,
+        # paired JPEG entries removed from scenes and empty duplicate scene dropped.
+        sd_res = api.read_kestrel_scenedata(str(tmp_path))
+        assert sd_res["success"] is True
+        sd = sd_res["data"]
+        assert sd["image_ratings"]["DSC04001.ARW"] == 5
+        assert sd["image_ratings"]["DSC04002(1).ARW"] == 4
+        assert "DSC04001.jpg" not in sd["image_ratings"]
+        assert "DSC04002.jpg" not in sd["image_ratings"]
+        assert sd["scenes"]["1"]["image_filenames"] == ["DSC04001.ARW"]
+        assert "3" not in sd["scenes"]
+
+        # Writing scenedata back from UI must NOT resurrect hidden paired JPEGs
+        w_sd = api.write_kestrel_scenedata(str(tmp_path), sd)
+        assert w_sd["success"] is True
+        saved_sd = json.loads((kdir / "kestrel_scenedata.json").read_text(encoding="utf-8"))
+        assert "3" not in saved_sd["scenes"]
+        assert saved_sd["scenes"]["1"]["image_filenames"] == ["DSC04001.ARW"]
+
+    def test_carryover_when_jpeg_analyzed_before_arw_arrives(self):
+        import pandas as pd
+
+        df = pd.DataFrame([
+            {
+                "filename": "DSC05086.jpg",
+                "species": "Eurasian Eagle-Owl",
+                "culled": "accept",
+                "culled_origin": "manual",
+                "favorite": "1",
+                "best": "",
+            }
+        ])
+        pruned, carryover = merge_paired_dataframe_rows(
+            df,
+            {"DSC05086.jpg": "DSC05086(1).ARW"},
+            only_when_raw_present=False,
+        )
+        assert pruned.empty
+        assert carryover["DSC05086(1).ARW"] == {
+            "culled": "accept",
+            "culled_origin": "manual",
+            "favorite": "1",
+            "best": "",
+        }
+

@@ -1339,10 +1339,16 @@ class AnalysisPipeline:
             _all_stores = [st for st in (emb_store, sig_crop_store, frame_store) if st is not None]
 
             # If a previously analysed JPEG now has a metadata-compatible RAW
-            # partner in the same folder, retire the superseded JPEG row so
-            # only the RAW is kept in the database and displayed in the UI.
+            # partner in the same folder, merge its user decisions (auto-keep
+            # if either RAW or JPEG was accepted; union favorites/best) into
+            # the RAW row and retire the superseded JPEG row.
+            _paired_jpeg_carryover: Dict[str, dict] = {}
             if not database.empty and "filename" in database.columns:
-                from .raw_jpeg_pair import resolve_raw_jpeg_pairs
+                from .raw_jpeg_pair import (
+                    merge_paired_dataframe_rows,
+                    merge_paired_scenedata,
+                    resolve_raw_jpeg_pairs,
+                )
 
                 _, _paired_jpeg_to_raw = resolve_raw_jpeg_pairs(
                     list(disk_sizes.keys()), folder=folder
@@ -1355,10 +1361,29 @@ class AnalysisPipeline:
                             str(fn)
                             for fn in database.loc[_paired_mask, "filename"].values
                         ]
-                        database = database.loc[~_paired_mask].copy()
+                        database, _paired_jpeg_carryover = merge_paired_dataframe_rows(
+                            database,
+                            _paired_jpeg_to_raw,
+                            only_when_raw_present=False,
+                        )
                         self._save_database_soft(database, db_path, "paired_jpeg_prune")
                         for _st in _all_stores:
                             _st.remove(_dropped_jpegs)
+                        # Also fold paired JPEG ratings/scenes into scenedata.json if present.
+                        _sd_path = os.path.join(kestrel_dir, SCENEDATA_FILENAME)
+                        if os.path.isfile(_sd_path):
+                            try:
+                                with open(_sd_path, "r", encoding="utf-8") as _sdf:
+                                    _sd_obj = json.load(_sdf)
+                                if isinstance(_sd_obj, dict):
+                                    merge_paired_scenedata(_sd_obj, _paired_jpeg_to_raw)
+                                    write_json_atomic(_sd_path, _sd_obj)
+                            except Exception as _sd_err:
+                                log_warning(
+                                    self._log_path,
+                                    "paired_jpeg_scenedata_merge_failed",
+                                    f"Could not merge paired JPEG scenedata: {_sd_err}",
+                                )
                         log_event(
                             self._log_path,
                             {
@@ -1366,6 +1391,7 @@ class AnalysisPipeline:
                                 "event": "paired_jpeg_rows_pruned",
                                 "folder": folder,
                                 "count": len(_dropped_jpegs),
+                                "carryover_raws": len(_paired_jpeg_carryover),
                             },
                         )
 
@@ -1599,6 +1625,13 @@ class AnalysisPipeline:
                 nonlocal database, pending_rows, db_dirty
                 if not pending_rows:
                     return
+                if _paired_jpeg_carryover:
+                    for _row in pending_rows:
+                        _carried = _paired_jpeg_carryover.pop(str(_row.get("filename", "")), None)
+                        if _carried:
+                            for _k, _v in _carried.items():
+                                if _k != "rating" and _v:
+                                    _row[_k] = _v
                 rows_df = pd.DataFrame(pending_rows)
                 pending_rows = []
                 if database.empty:

@@ -2197,6 +2197,36 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         self._regroup_cache = None
         return {'success': True, 'error': ''}
 
+    @classmethod
+    def _merge_paired_jpegs_in_scenedata(cls, root_dir: str, scenedata: dict) -> dict:
+        """Fold paired JPEG ratings and scene entries into their owning RAW."""
+        if not isinstance(scenedata, dict):
+            return scenedata
+        all_names: set[str] = set()
+        ratings = scenedata.get('image_ratings')
+        if isinstance(ratings, dict):
+            all_names.update(str(k) for k in ratings.keys())
+        scenes = scenedata.get('scenes')
+        if isinstance(scenes, dict):
+            for sc in scenes.values():
+                if isinstance(sc, dict):
+                    for fn in sc.get('image_filenames') or []:
+                        all_names.add(str(fn))
+        if not all_names:
+            return scenedata
+        jpeg_to_raw = cls._paired_jpeg_map_for_filenames(root_dir, all_names, all_names)
+        if not jpeg_to_raw:
+            return scenedata
+        try:
+            try:
+                from kestrel_analyzer.raw_jpeg_pair import merge_paired_scenedata
+            except ImportError:
+                from analyzer.kestrel_analyzer.raw_jpeg_pair import merge_paired_scenedata  # type: ignore[no-redef]
+            return merge_paired_scenedata(scenedata, jpeg_to_raw, active_raws=all_names)
+        except Exception as exc:
+            warn(f'[API] paired RAW+JPEG scenedata merge failed: {exc}')
+            return scenedata
+
     def read_kestrel_scenedata(self, folder_path: str) -> dict:
         """Read kestrel_scenedata.json from a folder's .kestrel directory.
 
@@ -2222,6 +2252,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
 
             with open(scenedata_path, 'r', encoding='utf-8') as f:
                 data = complete_scenedata(json.load(f))
+            data = self._merge_paired_jpegs_in_scenedata(root_path, data)
             return {'success': True, 'data': data, 'error': ''}
         except Exception as e:
             error(f'[API] read_kestrel_scenedata({folder_path!r}) error: {e}')
@@ -2276,6 +2307,14 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             for name in scene.get('image_filenames') or []:
                 known.add(str(name))
 
+        existing_names = []
+        for scene in existing_scenes.values():
+            if isinstance(scene, dict):
+                existing_names.extend(str(n) for n in (scene.get('image_filenames') or []) if str(n))
+        superseded_jpegs = cls._paired_jpegs_for_filenames(
+            root_dir, list(known) + existing_names, known
+        )
+
         preserved = 0
         for sid, scene in existing_scenes.items():
             if not isinstance(scene, dict):
@@ -2283,6 +2322,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             survivors = [
                 str(n) for n in (scene.get('image_filenames') or [])
                 if str(n) and str(n) not in known
+                and str(n) not in superseded_jpegs
                 and cls._photo_still_in_folder(root_dir, n)
             ]
             if not survivors:
@@ -7158,8 +7198,8 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         return None
 
     @staticmethod
-    def _paired_jpegs_for_filenames(root_dir: str, filenames, active_raws: set[str]) -> set[str]:
-        """Return JPEG filenames in ``filenames`` paired with a RAW in ``active_raws``."""
+    def _paired_jpeg_map_for_filenames(root_dir: str, filenames, active_raws: set[str]) -> dict[str, str]:
+        """Return ``{jpeg_fn: raw_fn}`` for JPEGs paired with a RAW in ``active_raws``."""
         has_raw = False
         has_jpg = False
         jpg_exts = {str(e).lower() for e in (_JPEG_EXTENSIONS or [])}
@@ -7172,7 +7212,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             if has_raw and has_jpg:
                 break
         if not (has_raw and has_jpg):
-            return set()
+            return {}
         try:
             try:
                 from kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs
@@ -7181,19 +7221,26 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             folder = root_dir if (root_dir and os.path.isdir(root_dir)) else None
             _, jpeg_to_raw = resolve_raw_jpeg_pairs(filenames, folder=folder)
             return {
-                j for j, r in jpeg_to_raw.items()
+                j: r for j, r in jpeg_to_raw.items()
                 if r in active_raws
             }
         except Exception as exc:
             warn(f'[API] paired RAW+JPEG filter skipped: {exc}')
-            return set()
+            return {}
+
+    @classmethod
+    def _paired_jpegs_for_filenames(cls, root_dir: str, filenames, active_raws: set[str]) -> set[str]:
+        """Return JPEG filenames in ``filenames`` paired with a RAW in ``active_raws``."""
+        return set(cls._paired_jpeg_map_for_filenames(root_dir, filenames, active_raws).keys())
 
     def _filter_paired_jpeg_rows_from_csv(self, root_dir: str, csv_text: str) -> str:
-        """Hide paired JPEG rows when their metadata-matched RAW is also in the CSV.
+        """Combine paired JPEG rows into their RAW rows when both are in the CSV.
 
-        Ensures already-analysed folders that contain both a RAW row and its
-        paired JPEG row (e.g. ``DSC05086(1).ARW`` + ``DSC05086.jpg``) display
-        only the RAW in the UI.
+        Merges user decisions onto the RAW row with an auto-keep rule (if
+        either the RAW or the JPEG was accepted, the merged RAW is kept as
+        ``accept``; ``favorite`` / ``best`` are unioned and higher ratings
+        win), then hides the duplicate paired JPEG row so only the RAW is
+        displayed in the UI.
         """
         if not csv_text or '\n' not in csv_text:
             return csv_text
@@ -7204,13 +7251,23 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         if df.empty or 'filename' not in df.columns:
             return csv_text
         names = [str(x) for x in df['filename'].values]
-        paired_jpegs = self._paired_jpegs_for_filenames(root_dir, names, set(names))
-        if not paired_jpegs:
+        jpeg_to_raw = self._paired_jpeg_map_for_filenames(root_dir, names, set(names))
+        if not jpeg_to_raw:
             return csv_text
-        filtered = df.loc[~df['filename'].astype(str).isin(paired_jpegs)]
-        if len(filtered) == len(df):
+        try:
+            try:
+                from kestrel_analyzer.raw_jpeg_pair import merge_paired_dataframe_rows
+            except ImportError:
+                from analyzer.kestrel_analyzer.raw_jpeg_pair import merge_paired_dataframe_rows  # type: ignore[no-redef]
+            merged_df, _ = merge_paired_dataframe_rows(
+                df, jpeg_to_raw, only_when_raw_present=True
+            )
+            if len(merged_df) == len(df):
+                return csv_text
+            return merged_df.to_csv(index=False, lineterminator='\r\n')
+        except Exception as exc:
+            warn(f'[API] paired RAW+JPEG CSV merge failed: {exc}')
             return csv_text
-        return filtered.to_csv(index=False, lineterminator='\r\n')
 
     def _find_companion_files(self, root_path: str, filename: str,
                               dir_index: dict | None = None) -> list[str]:

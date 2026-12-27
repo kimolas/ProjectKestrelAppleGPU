@@ -902,3 +902,290 @@ def find_paired_jpegs_for_raw(
         jpeg_extensions=jpeg_extensions,
     )
     return raw_to_jpegs.get(raw_filename, [])
+
+
+# ---------------------------------------------------------------------------
+# User-tag / cull-decision merging for previously analyzed RAW+JPEG pairs
+# ---------------------------------------------------------------------------
+
+_CULL_ORIGIN_RANK = {
+    "": 0,
+    "auto": 1,
+    "verified": 2,
+    "manual": 3,
+}
+
+
+def _norm_cell_str(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val != val:  # NaN
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
+
+
+def _is_truthy_flag(val) -> bool:
+    s = _norm_cell_str(val).lower()
+    return s in ("1", "1.0", "true", "yes")
+
+
+def _parse_numeric_rating(val) -> float | None:
+    if isinstance(val, dict):
+        val = val.get("rating")
+    s = _norm_cell_str(val)
+    if not s:
+        return None
+    try:
+        r = float(s)
+        return r if r > 0 else None
+    except ValueError:
+        return None
+
+
+def merge_cull_decision(
+    raw_culled,
+    raw_origin,
+    jpg_culled,
+    jpg_origin,
+) -> tuple[str, str]:
+    """Combine cull status for a paired RAW + JPEG with an auto-keep rule.
+
+    If **either** the RAW or the JPEG was accepted (``culled == 'accept'``),
+    the merged photo is kept (``'accept'``), using the highest-confidence
+    origin among the accepting side(s) (``manual`` > ``verified`` > ``auto``).
+    Otherwise, if either was rejected, returns ``'reject'`` with the strongest
+    rejecting origin; if neither was tagged, returns ``('', '')``.
+    """
+    rc = _norm_cell_str(raw_culled).lower()
+    ro = _norm_cell_str(raw_origin).lower()
+    jc = _norm_cell_str(jpg_culled).lower()
+    jo = _norm_cell_str(jpg_origin).lower()
+
+    accept_origins = []
+    if rc == "accept":
+        accept_origins.append(ro)
+    if jc == "accept":
+        accept_origins.append(jo)
+    if accept_origins:
+        best_origin = max(accept_origins, key=lambda o: _CULL_ORIGIN_RANK.get(o, 0))
+        return "accept", best_origin
+
+    reject_origins = []
+    if rc == "reject":
+        reject_origins.append(ro)
+    if jc == "reject":
+        reject_origins.append(jo)
+    if reject_origins:
+        best_origin = max(reject_origins, key=lambda o: _CULL_ORIGIN_RANK.get(o, 0))
+        return "reject", best_origin
+
+    # Preserve non-standard non-empty status if present on either side.
+    if rc:
+        return rc, ro
+    if jc:
+        return jc, jo
+    return "", ""
+
+
+def merge_paired_user_fields(raw_fields: dict, jpg_fields: dict) -> dict:
+    """Merge user-editable CSV fields from a paired RAW and JPEG.
+
+    * ``culled`` / ``culled_origin``: auto-keep if either side is ``accept``.
+    * ``favorite`` / ``best``: kept (``'1'``) if set on either side (``best``
+      also implies ``favorite``).
+    * ``rating`` (legacy CSV column, when present): takes the higher rating.
+    """
+    out = dict(raw_fields)
+
+    culled, origin = merge_cull_decision(
+        raw_fields.get("culled", ""),
+        raw_fields.get("culled_origin", ""),
+        jpg_fields.get("culled", ""),
+        jpg_fields.get("culled_origin", ""),
+    )
+    if "culled" in raw_fields or "culled" in jpg_fields or culled:
+        out["culled"] = culled
+    if "culled_origin" in raw_fields or "culled_origin" in jpg_fields or origin:
+        out["culled_origin"] = origin
+
+    fav = _is_truthy_flag(raw_fields.get("favorite")) or _is_truthy_flag(jpg_fields.get("favorite"))
+    best = _is_truthy_flag(raw_fields.get("best")) or _is_truthy_flag(jpg_fields.get("best"))
+    if best:
+        fav = True
+    if "favorite" in raw_fields or "favorite" in jpg_fields or fav:
+        out["favorite"] = "1" if fav else ""
+    if "best" in raw_fields or "best" in jpg_fields or best:
+        out["best"] = "1" if best else ""
+
+    if "rating" in raw_fields or "rating" in jpg_fields:
+        rr = _parse_numeric_rating(raw_fields.get("rating"))
+        jr = _parse_numeric_rating(jpg_fields.get("rating"))
+        if rr is not None and jr is not None:
+            best_r = max(rr, jr)
+            out["rating"] = str(int(best_r)) if best_r.is_integer() else str(best_r)
+        elif jr is not None:
+            out["rating"] = str(int(jr)) if jr.is_integer() else str(jr)
+        elif rr is not None:
+            out["rating"] = str(int(rr)) if rr.is_integer() else str(rr)
+        else:
+            out["rating"] = ""
+
+    return out
+
+
+_USER_TAG_COLUMNS = ("culled", "culled_origin", "favorite", "best", "rating")
+
+
+def merge_paired_dataframe_rows(
+    df,
+    jpeg_to_raw: dict[str, str],
+    *,
+    only_when_raw_present: bool = True,
+):
+    """Merge paired JPEG user tags into their RAW rows and drop the JPEG rows.
+
+    Returns ``(merged_df, carryover_by_raw)`` where ``carryover_by_raw`` maps
+    RAW filenames that are NOT yet in ``df`` (only populated when
+    ``only_when_raw_present=False``) to the merged user tags salvaged from
+    their pruned paired JPEG(s).
+    """
+    if df.empty or "filename" not in df.columns or not jpeg_to_raw:
+        return df, {}
+
+    out = df.copy()
+    fn_series = out["filename"].astype(str)
+    idx_by_name: dict[str, list] = {}
+    for row_idx, fn in zip(out.index, fn_series.values):
+        idx_by_name.setdefault(fn, []).append(row_idx)
+
+    present_user_cols = [c for c in _USER_TAG_COLUMNS if c in out.columns]
+    # Ensure string/object dtype on user tag columns before assigning strings so
+    # pandas doesn't choke on float64 all-NaN columns.
+    for c in present_user_cols:
+        if out[c].dtype != object:
+            out[c] = out[c].astype(object)
+
+    drop_indices = set()
+    carryover_by_raw: dict[str, dict] = {}
+
+    def _extract_user_dict(row_idx) -> dict:
+        return {c: _norm_cell_str(out.at[row_idx, c]) for c in present_user_cols}
+
+    for jpg_fn, raw_fn in jpeg_to_raw.items():
+        jpg_rows = idx_by_name.get(jpg_fn)
+        if not jpg_rows:
+            continue
+        raw_rows = idx_by_name.get(raw_fn)
+        if only_when_raw_present and not raw_rows:
+            continue
+
+        # Fold all JPEG rows (usually 1) into a single user-field dict.
+        jpg_merged: dict = {}
+        for j_idx in jpg_rows:
+            jpg_merged = (
+                merge_paired_user_fields(jpg_merged, _extract_user_dict(j_idx))
+                if jpg_merged
+                else _extract_user_dict(j_idx)
+            )
+            drop_indices.add(j_idx)
+
+        if raw_rows:
+            for r_idx in raw_rows:
+                raw_fields = _extract_user_dict(r_idx)
+                combined = merge_paired_user_fields(raw_fields, jpg_merged)
+                for col, val in combined.items():
+                    if col in out.columns:
+                        out.at[r_idx, col] = val
+        elif jpg_merged and any(v for v in jpg_merged.values()):
+            prev = carryover_by_raw.get(raw_fn)
+            carryover_by_raw[raw_fn] = (
+                merge_paired_user_fields(prev, jpg_merged) if prev else jpg_merged
+            )
+
+    if drop_indices:
+        out = out.loc[~out.index.isin(drop_indices)].copy()
+
+    return out, carryover_by_raw
+
+
+def merge_paired_scenedata(
+    scenedata: dict,
+    jpeg_to_raw: dict[str, str],
+    active_raws: set[str] | None = None,
+) -> dict:
+    """Merge paired JPEG ratings and scene membership into their owning RAWs.
+
+    Mutates and returns ``scenedata``:
+      * ``image_ratings``: if both RAW and paired JPEG have a star rating,
+        keeps the higher rating on the RAW and removes the JPEG key.
+      * ``scenes``: drops paired JPEG filenames from scenes (promoting the
+        JPEG slot to the RAW if the RAW isn't already in any scene), and drops
+        scenes left empty only by removing duplicate paired JPEGs.
+    """
+    if not isinstance(scenedata, dict) or not jpeg_to_raw:
+        return scenedata
+
+    effective = {
+        j: r for j, r in jpeg_to_raw.items()
+        if active_raws is None or r in active_raws
+    }
+    if not effective:
+        return scenedata
+
+    ratings = scenedata.get("image_ratings")
+    if isinstance(ratings, dict):
+        for jpg_fn, raw_fn in effective.items():
+            if jpg_fn not in ratings:
+                continue
+            j_val = ratings.pop(jpg_fn)
+            if raw_fn not in ratings:
+                ratings[raw_fn] = j_val
+            else:
+                r_val = ratings[raw_fn]
+                rr = _parse_numeric_rating(r_val)
+                jr = _parse_numeric_rating(j_val)
+                if jr is not None and (rr is None or jr > rr):
+                    ratings[raw_fn] = j_val
+
+    scenes = scenedata.get("scenes")
+    if isinstance(scenes, dict):
+        raws_in_scenes: set[str] = set()
+        for sc in scenes.values():
+            if isinstance(sc, dict):
+                for fn in sc.get("image_filenames") or []:
+                    raws_in_scenes.add(str(fn))
+
+        empty_scene_ids: list[str] = []
+        for sid, sc in scenes.items():
+            if not isinstance(sc, dict):
+                continue
+            fns = sc.get("image_filenames")
+            if not isinstance(fns, list) or not fns:
+                continue
+            changed = False
+            new_fns: list[str] = []
+            seen_in_scene: set[str] = set()
+            for fn in fns:
+                fn_s = str(fn)
+                owner = effective.get(fn_s)
+                if owner is not None:
+                    changed = True
+                    if owner not in raws_in_scenes and owner not in seen_in_scene:
+                        new_fns.append(owner)
+                        seen_in_scene.add(owner)
+                        raws_in_scenes.add(owner)
+                else:
+                    if fn_s not in seen_in_scene:
+                        new_fns.append(fn_s)
+                        seen_in_scene.add(fn_s)
+            if changed:
+                sc["image_filenames"] = new_fns
+                if not new_fns:
+                    empty_scene_ids.append(sid)
+
+        for sid in empty_scene_ids:
+            scenes.pop(sid, None)
+
+    return scenedata
+
