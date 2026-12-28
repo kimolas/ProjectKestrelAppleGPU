@@ -43,8 +43,12 @@ from kestrel_analyzer.icloud_photos_sync import (
     PhotoAsset,
     SyncConfig,
     apply_icloud_sync,
+    apply_icloud_sync_batch,
+    is_folder_fully_analyzed,
     load_sync_state,
+    merge_date_ranges,
     plan_icloud_sync,
+    plan_icloud_sync_batch,
 )
 
 pytestmark = pytest.mark.unit
@@ -577,3 +581,179 @@ class TestBridgeAndSettings:
         assert res["success"] is True
         assert res["imported"] == 1
         assert res["imported_files"] == ["IMG_100.ARW"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Global Workspace Batch Sync (fully-analyzed filter + single batched prune)
+# ---------------------------------------------------------------------------
+
+
+class TestWorkspaceBatchSync:
+    def test_merge_date_ranges_collapses_overlapping_windows(self):
+        # Two nearby trips + one distant trip -> 2 windows instead of 3
+        day = 86400.0
+        merged = merge_date_ranges([(10 * day, 11 * day), (12 * day, 13 * day), (60 * day, 61 * day)], pad_sec=2 * day)
+        assert len(merged) == 2
+        assert merged[0] == (8 * day, 15 * day)
+        assert merged[1] == (58 * day, 63 * day)
+
+    def test_batch_skips_unanalyzed_incomplete_and_errored_folders_and_batches_prunes(
+        self, tmp_path, monkeypatch
+    ):
+        t0 = 1_750_000_000.0
+        # Folder 1: fully analyzed (2 kept + 1 rejected ARW+JPEG pair)
+        f_done1 = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["D1_A.ARW", "D1_A.JPG", "D1_B.JPG"],
+            reject_files=["D1_R.ARW", "D1_R.JPG"],
+            timestamps={
+                "D1_A.ARW": t0,
+                "D1_A.JPG": t0,
+                "D1_B.JPG": t0 + 10,
+                "D1_R.ARW": t0 + 20,
+                "D1_R.JPG": t0 + 20,
+            },
+            folder_name="2026-04-10",
+        )
+        # Folder 2: fully analyzed (1 kept + 1 rejected ARW)
+        f_done2 = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["D2_A.ARW"],
+            reject_files=["D2_R.ARW"],
+            timestamps={"D2_A.ARW": t0 + 86400, "D2_R.ARW": t0 + 86410},
+            folder_name="2026-04-11",
+        )
+        # Folder 3: incomplete (2 images on disk, only 1 in CSV)
+        f_partial = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["P1.ARW"],
+            timestamps={"P1.ARW": t0 + 172800},
+            folder_name="2026-04-12-partial",
+        )
+        (f_partial / "P2.ARW").write_bytes(b"UNANALYZED")
+        # Folder 4: has an Error row in CSV
+        f_err = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["E1.ARW"],
+            timestamps={"E1.ARW": t0 + 259200},
+            folder_name="2026-04-13-err",
+        )
+        save_database(
+            pd.DataFrame([{"filename": "E1.ARW", "species": "Error", "quality": -1.0, "scene_count": 1}]),
+            str(f_err / ".kestrel" / "kestrel_database.csv"),
+        )
+        # Folder 5: never analyzed (no .kestrel/)
+        f_raw = tmp_path / "2026-04-14-raw"
+        f_raw.mkdir()
+        (f_raw / "RAW1.ARW").write_bytes(b"RAW")
+
+        # Keep fake timestamps across all folders
+        all_ts = {
+            "D1_A.ARW": t0,
+            "D1_A.JPG": t0,
+            "D1_B.JPG": t0 + 10,
+            "D1_R.ARW": t0 + 20,
+            "D1_R.JPG": t0 + 20,
+            "D2_A.ARW": t0 + 86400,
+            "D2_R.ARW": t0 + 86410,
+        }
+        monkeypatch.setattr(
+            sync_mod,
+            "get_capture_time",
+            lambda p: datetime.fromtimestamp(all_ts[os.path.basename(p)]) if os.path.basename(p) in all_ts else None,
+        )
+        from kestrel_analyzer import raw_jpeg_pair
+
+        monkeypatch.setattr(
+            raw_jpeg_pair,
+            "read_pair_metadata",
+            lambda p: raw_jpeg_pair.ImagePairMeta(
+                capture_time=(
+                    datetime.fromtimestamp(all_ts[os.path.basename(str(p))])
+                    if os.path.basename(str(p)) in all_ts
+                    else None
+                ),
+                make="SONY",
+                model="ILCE-1",
+                width=6000,
+                height=4000,
+            ),
+        )
+
+        # Pre-populate Photos with the rejected assets from BOTH fully-analyzed folders!
+        backend = FakePhotosBackend(
+            initial_assets=[
+                PhotoAsset("ID-D1-R-RAW", ("D1_R.ARW",), creation_timestamp=t0 + 20),
+                PhotoAsset("ID-D1-R-JPG", ("D1_R.JPG",), creation_timestamp=t0 + 20),
+                PhotoAsset("ID-D2-R-RAW", ("D2_R.ARW",), creation_timestamp=t0 + 86410),
+            ]
+        )
+
+        all_folders = [str(f_done1), str(f_done2), str(f_partial), str(f_err), str(f_raw)]
+        cfg = SyncConfig(format_mode="prefer_arw", export_scope="kept", prune_rejects=True, two_way=True)
+
+        batch_plan = plan_icloud_sync_batch(all_folders, cfg, backend)
+        summary = batch_plan.to_summary_dict()
+        assert summary["totals"]["eligible_folders"] == 2
+        assert summary["totals"]["skipped_folders"] == 3
+        assert summary["totals"]["to_import"] == 3  # D1_A.ARW, D1_B.JPG, D2_A.ARW (D1_A.JPG skipped!)
+        assert summary["totals"]["to_prune_from_icloud"] == 3  # D1_R.ARW, D1_R.JPG, D2_R.ARW
+        skip_reasons = {s["folder_name"]: s["reason"] for s in summary["skipped_folders"]}
+        assert "incomplete" in skip_reasons["2026-04-12-partial"]
+        assert "has_errors" in skip_reasons["2026-04-13-err"]
+        assert skip_reasons["2026-04-14-raw"] == "not_analyzed"
+
+        res = apply_icloud_sync_batch(all_folders, cfg, backend)
+        assert res["success"] is True
+        assert res["synced_folders"] == 2
+        assert res["imported"] == 3
+        assert res["pruned_from_icloud"] == 3
+        # CRITICAL: All rejects across BOTH folders deleted in ONE single Photos batch!
+        assert len(backend.delete_batches) == 1
+        assert set(backend.delete_batches[0]) == {"ID-D1-R-RAW", "ID-D1-R-JPG", "ID-D2-R-RAW"}
+        # Each folder got its own named album
+        assert len(backend.albums["2026-04-10"]) == 2
+        assert len(backend.albums["2026-04-11"]) == 1
+
+        # Re-running batch preview immediately -> 0 changes!
+        plan2 = plan_icloud_sync_batch(all_folders, cfg, backend)
+        assert plan2.has_changes is False
+        assert plan2.to_summary_dict()["totals"]["already_in_sync"] == 3
+
+    def test_api_bridge_batch_preview_and_apply(self, tmp_path, monkeypatch):
+        import api_bridge
+        import icloud_photos_bridge
+
+        t0 = 1_750_000_000.0
+        f1 = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["A1.ARW"],
+            timestamps={"A1.ARW": t0},
+            folder_name="2026-05-01",
+        )
+        f_unfin = tmp_path / "2026-05-02"
+        f_unfin.mkdir()
+        (f_unfin / "B1.ARW").write_bytes(b"RAW")
+
+        saved_settings: Dict[str, object] = {}
+        monkeypatch.setattr(icloud_photos_bridge, "load_persisted_settings", lambda: dict(saved_settings))
+        monkeypatch.setattr(icloud_photos_bridge, "save_persisted_settings", lambda d: saved_settings.update(d))
+
+        api = api_bridge.Api()
+        api._icloud_backend = FakePhotosBackend()
+
+        prev = api.preview_icloud_photos_sync_batch([str(f1), str(f_unfin)], {"format_mode": "prefer_arw"})
+        assert prev["success"] is True
+        assert prev["totals"]["eligible_folders"] == 1
+        assert prev["totals"]["skipped_folders"] == 1
+        assert prev["totals"]["to_import"] == 1
+
+        res = api.apply_icloud_photos_sync_batch([str(f1), str(f_unfin)])
+        assert res["success"] is True
+        assert res["synced_folders"] == 1
+        assert res["imported"] == 1

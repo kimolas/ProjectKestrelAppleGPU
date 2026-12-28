@@ -297,5 +297,214 @@
     runPreview();
   }
 
-  window.KestrelICloudPhotosSync = { open, formatSummaryToast, renderPreviewHtml, TEXT };
+  function formatBatchSummaryToast(res) {
+    if (!res || (!res.success && !res.imported && !res.pruned_from_icloud && !res.rejected_in_kestrel && !res.favorites_to_icloud && !res.favorites_to_kestrel)) {
+      return fill(TEXT.syncFailed, { error: (res && res.error) || T('unknown error') });
+    }
+    const parts = [];
+    if (res.synced_folders) parts.push(T('{n} folder(s)', { n: res.synced_folders }));
+    if (res.imported) parts.push(T('{n} imported', { n: res.imported }));
+    if (res.pruned_from_icloud) parts.push(T('{n} pruned from Photos', { n: res.pruned_from_icloud }));
+    if (res.rejected_in_kestrel) parts.push(T('{n} rejected in Kestrel', { n: res.rejected_in_kestrel }));
+    if (res.favorites_to_icloud) parts.push(T('{n} favorites → Photos', { n: res.favorites_to_icloud }));
+    if (res.favorites_to_kestrel) parts.push(T('{n} favorites → Kestrel', { n: res.favorites_to_kestrel }));
+    const skippedN = Array.isArray(res.skipped_folders) ? res.skipped_folders.length : 0;
+    if (skippedN) parts.push(T('{n} unfinished skipped', { n: skippedN }));
+    const suffix = res.error ? ` (${res.error})` : '';
+    return `${TEXT.syncDone}: ${parts.join(', ')}.${suffix}`;
+  }
+
+  function renderBatchPreviewHtml(plan) {
+    if (!plan) return '';
+    if (!plan.success) {
+      return `<div style="color:var(--danger,#e55353);font-size:13px;">${escapeHtml(plan.error || 'Preview failed')}</div>`;
+    }
+    const t = plan.totals || {};
+    const folders = Array.isArray(plan.folders) ? plan.folders : [];
+    const skipped = Array.isArray(plan.skipped_folders) ? plan.skipped_folders : [];
+
+    let html = '';
+    if (!t.eligible_folders) {
+      html += `<div style="font-size:13px;color:var(--warning,#eab308);font-weight:600;">No fully-analyzed folders found in workspace.</div>`;
+    } else if (!plan.has_changes) {
+      html += `<div style="font-size:13px;color:var(--success,#4ec97b);font-weight:600;">✓ All ${t.eligible_folders} fully-analyzed folder(s) are already in sync (${t.already_in_sync || 0} photos matched).</div>`;
+    } else {
+      const summaryParts = [];
+      if (t.to_import) summaryParts.push(`<span style="color:var(--accent,#5b9cf6);font-weight:600;">↑ ${t.to_import} import</span>`);
+      if (t.to_prune_from_icloud) summaryParts.push(`<span style="color:var(--danger,#e55353);font-weight:600;">✕ ${t.to_prune_from_icloud} prune from Photos</span>`);
+      if (t.to_reject_in_kestrel) summaryParts.push(`<span style="color:var(--danger,#e55353);font-weight:600;">↓ ${t.to_reject_in_kestrel} reject in Kestrel</span>`);
+      if (t.favorites_to_icloud) summaryParts.push(`♥ ${t.favorites_to_icloud} → Photos`);
+      if (t.favorites_to_kestrel) summaryParts.push(`♥ ${t.favorites_to_kestrel} → Kestrel`);
+      html += `<div style="font-size:13px;margin-bottom:8px;">${summaryParts.join(' &nbsp;·&nbsp; ')}</div>`;
+
+      const changed = folders.filter((f) => f.has_changes);
+      const listHtml = changed.map((f, idx) => {
+        const c = f.counts || {};
+        const badges = [];
+        if (c.to_import) badges.push(`↑${c.to_import}`);
+        if (c.to_prune_from_icloud) badges.push(`✕${c.to_prune_from_icloud}`);
+        if (c.to_reject_in_kestrel) badges.push(`↓${c.to_reject_in_kestrel}`);
+        if (c.favorites_to_icloud) badges.push(`♥↑${c.favorites_to_icloud}`);
+        if (c.favorites_to_kestrel) badges.push(`♥↓${c.favorites_to_kestrel}`);
+        return `
+          <label style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;cursor:pointer;">
+            <input type="checkbox" class="ic-batch-folder-cb" data-idx="${idx}" data-path="${escapeHtml(f.folder_path)}" checked />
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(f.folder_path)}">${escapeHtml(f.folder_name || baseName(f.folder_path))}</span>
+            <span style="opacity:0.85;font-variant-numeric:tabular-nums;">${escapeHtml(badges.join(' '))}</span>
+          </label>`;
+      }).join('');
+      html += `
+        <div style="max-height:190px;overflow-y:auto;padding:4px 6px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);">
+          ${listHtml}
+        </div>`;
+    }
+
+    const metaParts = [];
+    if (t.eligible_folders) metaParts.push(`${t.eligible_folders} fully-analyzed folder(s)`);
+    if (t.already_in_sync) metaParts.push(`${t.already_in_sync} already in sync`);
+    if (t.skipped_paired_jpegs) metaParts.push(`${t.skipped_paired_jpegs} paired JPEG(s) skipped`);
+    if (metaParts.length) {
+      html += `<div style="margin-top:6px;font-size:12px;opacity:0.75;">${escapeHtml(metaParts.join(' · '))}</div>`;
+    }
+
+    if (skipped.length) {
+      const skipRows = skipped.slice(0, 30).map((s) =>
+        `${escapeHtml(s.folder_name || baseName(s.folder_path))}: ${escapeHtml(s.reason)}`
+      ).join('<br />');
+      const more = skipped.length > 30 ? `<br />(+${skipped.length - 30} more)` : '';
+      html += `
+        <details style="margin-top:8px;padding:6px 8px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);">
+          <summary style="cursor:pointer;font-size:12px;opacity:0.85;">Skipped ${skipped.length} folder(s) not fully analyzed</summary>
+          <div style="margin-top:6px;font-size:11.5px;opacity:0.75;max-height:110px;overflow-y:auto;">${skipRows}${more}</div>
+        </details>`;
+    }
+    return html;
+  }
+
+  async function openBatch(folderPaths, onAfterApply) {
+    const api = window.pywebview?.api;
+    if (!api?.preview_icloud_photos_sync_batch || !api?.apply_icloud_photos_sync_batch) {
+      showToast(TEXT.desktopOnly, 4000);
+      return;
+    }
+    const paths = Array.isArray(folderPaths) ? folderPaths.filter(Boolean) : [];
+    if (!paths.length) {
+      showToast(T('No folders loaded in workspace yet.'), 4000);
+      return;
+    }
+
+    let cfg = {
+      format_mode: 'prefer_arw',
+      export_scope: 'kept',
+      prune_rejects: true,
+      two_way: true,
+      album_mode: 'folder',
+      custom_album: '',
+    };
+    try {
+      const status = await api.get_icloud_photos_status();
+      if (status && status.supported === false) {
+        showToast(TEXT.desktopOnly, 4000);
+        return;
+      }
+      if (status && status.config) cfg = { ...cfg, ...status.config };
+    } catch (e) {
+      console.warn('[icloud-sync] status check failed', e);
+    }
+
+    const ui = buildDialog(`${paths.length} workspace folders`, cfg);
+    const { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum } = ui;
+    dlg.querySelector('#icloudSyncTitle').textContent = T('Sync workspace with iCloud Photos');
+    f('subtitle').textContent = T('Two-way sync for all fully-analyzed folders in your workspace ({n} checked). Unfinished folders are automatically skipped.', { n: paths.length });
+    const folderOpt = elAlbumMode.querySelector('option[value="folder"]');
+    if (folderOpt) folderOpt.textContent = T('Each folder’s name');
+
+    let previewSeq = 0;
+
+    const currentOptions = () => ({
+      format_mode: elFormat.value,
+      export_scope: elScope.value,
+      prune_rejects: Boolean(elPrune.checked),
+      two_way: Boolean(elTwoWay.checked),
+      album_mode: elAlbumMode.value,
+      custom_album: elCustomAlbum.value.trim(),
+      save_settings: true,
+    });
+
+    const selectedFolderPaths = () => {
+      const cbs = Array.from(dlg.querySelectorAll('.ic-batch-folder-cb'));
+      if (!cbs.length) return [];
+      return cbs.filter((cb) => cb.checked).map((cb) => cb.dataset.path).filter(Boolean);
+    };
+
+    const syncApplyEnabled = (planOk) => {
+      f('apply').disabled = !(planOk && selectedFolderPaths().length > 0);
+    };
+
+    async function runPreview() {
+      const seq = ++previewSeq;
+      f('apply').disabled = true;
+      f('previewBox').innerHTML = `<div style="font-size:13px;opacity:0.75;">${escapeHtml(TEXT.previewLoading)}</div>`;
+      let plan;
+      try {
+        plan = await api.preview_icloud_photos_sync_batch(paths, currentOptions());
+      } catch (e) {
+        plan = { success: false, error: String(e) };
+      }
+      if (seq !== previewSeq) return;
+      f('previewBox').innerHTML = renderBatchPreviewHtml(plan);
+      const ok = Boolean(plan && plan.success && plan.has_changes);
+      dlg.querySelectorAll('.ic-batch-folder-cb').forEach((cb) => {
+        cb.addEventListener('change', () => syncApplyEnabled(ok));
+      });
+      syncApplyEnabled(ok);
+    }
+
+    const onConfigChange = () => {
+      elCustomAlbum.style.display = elAlbumMode.value === 'custom' ? '' : 'none';
+      runPreview();
+    };
+    elFormat.addEventListener('change', onConfigChange);
+    elScope.addEventListener('change', onConfigChange);
+    elPrune.addEventListener('change', onConfigChange);
+    elTwoWay.addEventListener('change', onConfigChange);
+    elAlbumMode.addEventListener('change', onConfigChange);
+    elCustomAlbum.addEventListener('change', onConfigChange);
+    f('refresh').addEventListener('click', runPreview);
+    f('cancel').addEventListener('click', () => dlg.close());
+
+    f('apply').addEventListener('click', async () => {
+      const chosen = selectedFolderPaths();
+      if (!chosen.length) return;
+      const opts = currentOptions();
+      dlg.querySelectorAll('button, input, select').forEach((el) => { el.disabled = true; });
+      f('apply').textContent = TEXT.applying;
+      let res;
+      try {
+        res = await api.apply_icloud_photos_sync_batch(chosen, opts);
+      } catch (e) {
+        res = { success: false, error: String(e) };
+      }
+      dlg.close();
+      showToast(formatBatchSummaryToast(res), 9000);
+      if (res && res.kestrel_changed && typeof onAfterApply === 'function') {
+        try { onAfterApply(); } catch (e) { console.error('[icloud-sync] refresh callback', e); }
+      }
+    });
+
+    dlg.addEventListener('close', () => dlg.remove());
+    document.body.append(dlg);
+    dlg.showModal();
+    runPreview();
+  }
+
+  window.KestrelICloudPhotosSync = {
+    open,
+    openBatch,
+    formatSummaryToast,
+    formatBatchSummaryToast,
+    renderPreviewHtml,
+    renderBatchPreviewHtml,
+    TEXT,
+  };
 })();

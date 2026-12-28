@@ -913,36 +913,45 @@ def plan_icloud_sync(
     folder_path: str,
     config: SyncConfig,
     backend: PhotosBackend,
+    *,
+    _prefetched: Optional[Tuple[Dict[str, PhotoAsset], Dict[str, List[PhotoAsset]]]] = None,
+    _folder_state: Optional[Tuple[List[LocalPhotoInfo], List[LocalPhotoInfo], Dict[str, str], Dict[str, str]]] = None,
 ) -> SyncPlan:
     """Compute a dry-run 2-way sync plan without mutating Photos or Kestrel."""
-    kept_items, reject_items, _, _ = _collect_folder_state(folder_path)
+    if _folder_state is not None:
+        kept_items, reject_items, _, _ = _folder_state
+    else:
+        kept_items, reject_items, _, _ = _collect_folder_state(folder_path)
     state = load_sync_state(folder_path)
     synced_map: Dict[str, Dict[str, Any]] = state.get("synced", {})
 
-    # Determine date window across all local photos for fast Photos fetch.
-    timestamps = [
-        it.capture_ts for it in (*kept_items, *reject_items) if it.capture_ts is not None
-    ]
-    date_range: Optional[Tuple[float, float]] = None
-    if timestamps:
-        date_range = (
-            min(timestamps) - DATE_WINDOW_PAD_SEC,
-            max(timestamps) + DATE_WINDOW_PAD_SEC,
-        )
+    if _prefetched is not None:
+        by_id, assets_by_name = _prefetched
+    else:
+        # Determine date window across all local photos for fast Photos fetch.
+        timestamps = [
+            it.capture_ts for it in (*kept_items, *reject_items) if it.capture_ts is not None
+        ]
+        date_range: Optional[Tuple[float, float]] = None
+        if timestamps:
+            date_range = (
+                min(timestamps) - DATE_WINDOW_PAD_SEC,
+                max(timestamps) + DATE_WINDOW_PAD_SEC,
+            )
 
-    # Fetch exact status for every previously-synced local_id (immune to date edits).
-    tracked_ids = [
-        str(rec.get("local_id") or "")
-        for rec in synced_map.values()
-        if isinstance(rec, dict) and rec.get("local_id")
-    ]
-    by_id: Dict[str, PhotoAsset] = backend.fetch_assets_by_ids(tracked_ids) if tracked_ids else {}
+        # Fetch exact status for every previously-synced local_id (immune to date edits).
+        tracked_ids = [
+            str(rec.get("local_id") or "")
+            for rec in synced_map.values()
+            if isinstance(rec, dict) and rec.get("local_id")
+        ]
+        by_id = backend.fetch_assets_by_ids(tracked_ids) if tracked_ids else {}
 
-    # Fetch candidate assets in date window for filename + timestamp matching.
-    window_assets = backend.fetch_assets(date_range=date_range)
-    for asset in window_assets:
-        by_id.setdefault(asset.local_id, asset)
-    assets_by_name = _index_assets_by_filename(by_id.values())
+        # Fetch candidate assets in date window for filename + timestamp matching.
+        window_assets = backend.fetch_assets(date_range=date_range)
+        for asset in window_assets:
+            by_id.setdefault(asset.local_id, asset)
+        assets_by_name = _index_assets_by_filename(by_id.values())
 
     album_name = config.resolve_album_name(folder_path)
     plan = SyncPlan(
@@ -1218,4 +1227,380 @@ def apply_icloud_sync(
         "already_in_sync": plan.already_in_sync,
         "skipped_paired_jpegs": plan.skipped_paired_jpegs,
         "kestrel_changed": kestrel_changed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Workspace-Wide Batch Sync (All Fully-Analyzed Folders)
+# ---------------------------------------------------------------------------
+
+
+def is_folder_fully_analyzed(
+    folder_path: str,
+    inspect_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Check whether ``folder_path`` is fully analyzed and ready for global iCloud sync.
+
+    Returns ``(is_ready, reason, info_dict)``.
+    A folder is ready when it has a ``.kestrel`` database, zero errored rows,
+    ``processed >= total``, and either ``total > 0`` or rejected photos waiting in
+    ``_KESTREL_Rejects/`` (so all-rejected folders can still prune from iCloud).
+    """
+    base_name = os.path.basename(os.path.normpath(folder_path))
+    if base_name in (REJECTS_DIRNAME, KESTREL_DIR_NAME):
+        return False, "internal_folder", {"has_kestrel": False, "total": 0, "processed": 0, "errored": 0}
+
+    if inspect_fn is None:
+        from folder_inspector import inspect_folder as _default_inspect
+
+        inspect_fn = _default_inspect
+
+    info = inspect_fn(folder_path) or {}
+    has_kestrel = bool(info.get("has_kestrel", False))
+    total = int(info.get("total", 0) or 0)
+    processed = int(info.get("processed", 0) or 0)
+    errored = int(info.get("errored", 0) or 0)
+
+    if not has_kestrel:
+        return False, "not_analyzed", info
+    if errored > 0:
+        return False, f"has_errors ({errored} failed)", info
+    if processed < total:
+        return False, f"incomplete ({processed}/{total} analyzed)", info
+    if total == 0:
+        rejects_dir = os.path.join(folder_path, REJECTS_DIRNAME)
+        if not _list_image_files(rejects_dir):
+            return False, "empty", info
+    return True, "fully_analyzed", info
+
+
+def merge_date_ranges(
+    ranges: Sequence[Tuple[float, float]],
+    *,
+    pad_sec: float = DATE_WINDOW_PAD_SEC,
+) -> List[Tuple[float, float]]:
+    """Merge overlapping/adjacent ``(start, end)`` timestamp ranges after padding."""
+    if not ranges:
+        return []
+    padded = sorted((lo - pad_sec, hi + pad_sec) for lo, hi in ranges)
+    merged: List[Tuple[float, float]] = [padded[0]]
+    for lo, hi in padded[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+@dataclass
+class BatchSyncPlan:
+    config: Dict[str, Any]
+    folder_plans: List[SyncPlan] = field(default_factory=list)
+    skipped_folders: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def has_changes(self) -> bool:
+        return any(p.has_changes for p in self.folder_plans)
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        totals = {
+            "eligible_folders": len(self.folder_plans),
+            "folders_with_changes": sum(1 for p in self.folder_plans if p.has_changes),
+            "skipped_folders": len(self.skipped_folders),
+            "to_import": sum(len(p.to_import) for p in self.folder_plans),
+            "to_prune_from_icloud": sum(len(p.to_prune_from_icloud) for p in self.folder_plans),
+            "to_reject_in_kestrel": sum(len(p.to_reject_in_kestrel) for p in self.folder_plans),
+            "favorites_to_icloud": sum(len(p.favorites_to_icloud) for p in self.folder_plans),
+            "favorites_to_kestrel": sum(len(p.favorites_to_kestrel) for p in self.folder_plans),
+            "already_in_sync": sum(p.already_in_sync for p in self.folder_plans),
+            "skipped_paired_jpegs": sum(p.skipped_paired_jpegs for p in self.folder_plans),
+        }
+        folders = []
+        for p in self.folder_plans:
+            s = p.to_summary_dict()
+            s["folder_name"] = os.path.basename(os.path.normpath(p.folder_path)) or p.folder_path
+            folders.append(s)
+        return {
+            "config": self.config,
+            "has_changes": self.has_changes,
+            "totals": totals,
+            "folders": folders,
+            "skipped_folders": self.skipped_folders,
+        }
+
+
+def plan_icloud_sync_batch(
+    folder_paths: Sequence[str],
+    config: SyncConfig,
+    backend: PhotosBackend,
+    *,
+    inspect_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+) -> BatchSyncPlan:
+    """Compute a unified dry-run 2-way sync plan across all fully-analyzed folders.
+
+    Any folder that is not yet fully analyzed (no ``.kestrel`` DB, ``processed < total``,
+    ``errored > 0``, or empty) is skipped and listed under ``skipped_folders``.
+    Photos assets are fetched once across merged date windows for fast execution
+    even on 100k+ photo libraries.
+    """
+    batch = BatchSyncPlan(config=config.to_dict())
+
+    seen_norm: Set[str] = set()
+    eligible: List[str] = []
+    for raw_path in folder_paths:
+        if not raw_path or not os.path.isdir(raw_path):
+            continue
+        norm = os.path.normcase(os.path.realpath(raw_path))
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        ready, reason, info = is_folder_fully_analyzed(raw_path, inspect_fn=inspect_fn)
+        if not ready:
+            if reason != "internal_folder":
+                batch.skipped_folders.append(
+                    {
+                        "folder_path": raw_path,
+                        "folder_name": os.path.basename(os.path.normpath(raw_path)) or raw_path,
+                        "reason": reason,
+                        "processed": int(info.get("processed", 0) or 0),
+                        "total": int(info.get("total", 0) or 0),
+                        "errored": int(info.get("errored", 0) or 0),
+                    }
+                )
+            continue
+        eligible.append(raw_path)
+
+    if not eligible:
+        return batch
+
+    # Collect local folder states + tracked local_ids + date ranges across all eligible folders.
+    folder_states: Dict[str, Tuple[List[LocalPhotoInfo], List[LocalPhotoInfo], Dict[str, str], Dict[str, str]]] = {}
+    all_tracked_ids: List[str] = []
+    raw_ranges: List[Tuple[float, float]] = []
+    needs_full_fetch = False
+
+    for fp in eligible:
+        fstate = _collect_folder_state(fp)
+        folder_states[fp] = fstate
+        kept_items, reject_items, _, _ = fstate
+        st = load_sync_state(fp)
+        for rec in (st.get("synced") or {}).values():
+            if isinstance(rec, dict) and rec.get("local_id"):
+                all_tracked_ids.append(str(rec["local_id"]))
+        ts_list = [it.capture_ts for it in (*kept_items, *reject_items) if it.capture_ts is not None]
+        if ts_list:
+            raw_ranges.append((min(ts_list), max(ts_list)))
+        elif kept_items or reject_items:
+            needs_full_fetch = True
+
+    # Fetch Photos assets once (by tracked IDs + merged date windows).
+    by_id: Dict[str, PhotoAsset] = (
+        backend.fetch_assets_by_ids(list(dict.fromkeys(all_tracked_ids))) if all_tracked_ids else {}
+    )
+    if needs_full_fetch:
+        for asset in backend.fetch_assets(date_range=None):
+            by_id.setdefault(asset.local_id, asset)
+    else:
+        for lo, hi in merge_date_ranges(raw_ranges):
+            for asset in backend.fetch_assets(date_range=(lo, hi)):
+                by_id.setdefault(asset.local_id, asset)
+
+    assets_by_name = _index_assets_by_filename(by_id.values())
+    prefetched = (by_id, assets_by_name)
+
+    for fp in eligible:
+        plan = plan_icloud_sync(
+            fp,
+            config,
+            backend,
+            _prefetched=prefetched,
+            _folder_state=folder_states[fp],
+        )
+        batch.folder_plans.append(plan)
+
+    return batch
+
+
+def apply_icloud_sync_batch(
+    folder_paths: Sequence[str],
+    config: SyncConfig,
+    backend: PhotosBackend,
+    *,
+    inspect_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+    reject_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+    update_favorites_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Execute 2-way iCloud Photos sync across all fully-analyzed folders in one batch.
+
+    All rejected Photos assets across every folder are deleted in a SINGLE
+    ``backend.delete_assets(...)`` call so macOS shows only one confirmation prompt.
+    """
+    batch_plan = plan_icloud_sync_batch(folder_paths, config, backend, inspect_fn=inspect_fn)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    errors: List[str] = []
+    states_by_folder: Dict[str, Dict[str, Any]] = {}
+    total_imported = 0
+    total_rejected_local = 0
+    total_favs_down = 0
+    total_already = 0
+    total_skipped_jpegs = 0
+    kestrel_changed_folders: List[str] = []
+
+    # Collect cross-folder Photos mutations so favorites & deletes each run in ONE batch!
+    all_fav_ids_up: List[str] = []
+    all_prune_entries: List[Tuple[str, Dict[str, Any]]] = []  # (folder_path, prune_item)
+    seen_prune_ids: Set[str] = set()
+
+    for plan in batch_plan.folder_plans:
+        fp = plan.folder_path
+        state = load_sync_state(fp)
+        states_by_folder[fp] = state
+        synced_map = state.setdefault("synced", {})
+        pruned_map = state.setdefault("pruned", {})
+        rej_from_photos = state.setdefault("rejected_from_photos", {})
+        total_already += plan.already_in_sync
+        total_skipped_jpegs += plan.skipped_paired_jpegs
+
+        # Record matched assets.
+        for fn, meta in plan.matched_to_record.items():
+            synced_map[fn] = {
+                "local_id": meta["local_id"],
+                "paired_jpeg": meta.get("paired_jpeg"),
+                "synced_utc": synced_map.get(fn, {}).get("synced_utc") or now_iso,
+            }
+
+        # 1. Import new files for this folder (so each folder gets its own album cleanly).
+        if plan.to_import:
+            try:
+                paths = [it["file_path"] for it in plan.to_import]
+                fav_paths = {it["file_path"] for it in plan.to_import if it.get("favorite")}
+                id_by_path = backend.import_files(
+                    paths, favorite_paths=fav_paths, album_name=plan.album_name
+                )
+                for it in plan.to_import:
+                    lid = id_by_path.get(it["file_path"])
+                    if lid:
+                        total_imported += 1
+                        synced_map[it["filename"]] = {
+                            "local_id": lid,
+                            "paired_jpeg": it.get("paired_jpeg"),
+                            "synced_utc": now_iso,
+                        }
+                        pruned_map.pop(it["filename"], None)
+                        rej_from_photos.pop(it["filename"], None)
+            except Exception as exc:
+                errors.append(f"{os.path.basename(fp)}: import failed: {exc}")
+
+        # 2. Ensure existing matched assets are in this folder's album.
+        if plan.album_name and plan.album_add_existing:
+            try:
+                backend.add_to_album(
+                    [it["local_id"] for it in plan.album_add_existing], plan.album_name
+                )
+            except Exception as exc:
+                errors.append(f"{os.path.basename(fp)}: album update failed: {exc}")
+
+        for it in plan.favorites_to_icloud:
+            all_fav_ids_up.append(it["local_id"])
+
+        for it in plan.to_prune_from_icloud:
+            lid = it["local_id"]
+            if lid not in seen_prune_ids:
+                seen_prune_ids.add(lid)
+                all_prune_entries.append((fp, it))
+
+        # 3. Two-way Photos -> Kestrel deletions & favorites per folder.
+        folder_kestrel_changed = False
+        if plan.to_reject_in_kestrel:
+            names = [it["filename"] for it in plan.to_reject_in_kestrel]
+            if reject_fn is not None:
+                try:
+                    res = reject_fn(fp, names)
+                    moved = res.get("moved") if isinstance(res, dict) else None
+                    moved_set = set(moved) if isinstance(moved, list) else set(names)
+                    for it in plan.to_reject_in_kestrel:
+                        fn = it["filename"]
+                        if fn in moved_set or (isinstance(res, dict) and res.get("success")):
+                            total_rejected_local += 1
+                            folder_kestrel_changed = True
+                            synced_map.pop(fn, None)
+                            rej_from_photos[fn] = {
+                                "local_id": it["local_id"],
+                                "rejected_utc": now_iso,
+                            }
+                except Exception as exc:
+                    errors.append(f"{os.path.basename(fp)}: Kestrel reject failed: {exc}")
+            else:
+                errors.append(f"{os.path.basename(fp)}: no Kestrel reject handler configured")
+
+        if plan.favorites_to_kestrel:
+            fav_names = [it["filename"] for it in plan.favorites_to_kestrel]
+            if update_favorites_fn is not None:
+                try:
+                    res = update_favorites_fn(fp, fav_names)
+                    if isinstance(res, dict) and res.get("success"):
+                        total_favs_down += len(fav_names)
+                        folder_kestrel_changed = True
+                    else:
+                        err_msg = res.get("error") if isinstance(res, dict) else "unknown error"
+                        errors.append(f"{os.path.basename(fp)}: favorite update failed: {err_msg}")
+                except Exception as exc:
+                    errors.append(f"{os.path.basename(fp)}: favorite update failed: {exc}")
+
+        if folder_kestrel_changed:
+            kestrel_changed_folders.append(fp)
+
+    # 4. Single batched favorite push to Photos across all folders.
+    total_favs_up = 0
+    if all_fav_ids_up:
+        try:
+            total_favs_up = backend.set_favorites(list(dict.fromkeys(all_fav_ids_up)), favorite=True)
+        except Exception as exc:
+            errors.append(f"Favorite sync to Photos failed: {exc}")
+
+    # 5. Single batched delete across ALL folders -> ONE macOS confirmation prompt!
+    total_pruned = 0
+    if all_prune_entries:
+        try:
+            del_ids = [it["local_id"] for _, it in all_prune_entries]
+            total_pruned = backend.delete_assets(del_ids)
+            if total_pruned > 0:
+                for fp, it in all_prune_entries:
+                    st = states_by_folder[fp]
+                    synced_map = st.setdefault("synced", {})
+                    pruned_map = st.setdefault("pruned", {})
+                    synced_map.pop(it["filename"], None)
+                    synced_map.pop(it["matched_filename"], None)
+                    pruned_map[it["matched_filename"]] = {
+                        "local_id": it["local_id"],
+                        "pruned_utc": now_iso,
+                    }
+        except Exception as exc:
+            errors.append(f"Prune from Photos failed: {exc}")
+
+    # 6. Persist each synced folder's .kestrel/icloud_sync.json atomically.
+    for fp, st in states_by_folder.items():
+        st["last_sync_utc"] = now_iso
+        try:
+            save_sync_state(fp, st)
+        except Exception as exc:
+            errors.append(f"{os.path.basename(fp)}: could not save sync state: {exc}")
+
+    return {
+        "success": len(errors) == 0,
+        "errors": errors,
+        "error": "; ".join(errors) if errors else "",
+        "synced_folders": len(batch_plan.folder_plans),
+        "skipped_folders": batch_plan.skipped_folders,
+        "imported": total_imported,
+        "pruned_from_icloud": total_pruned,
+        "rejected_in_kestrel": total_rejected_local,
+        "favorites_to_icloud": total_favs_up,
+        "favorites_to_kestrel": total_favs_down,
+        "already_in_sync": total_already,
+        "skipped_paired_jpegs": total_skipped_jpegs,
+        "kestrel_changed": bool(kestrel_changed_folders),
+        "kestrel_changed_folders": kestrel_changed_folders,
     }

@@ -603,6 +603,7 @@
       // Rebuild the flat visible order for shift-range selection
       _treeFlatOrder = [];
       container.innerHTML = '';
+      if (typeof syncICloudSyncAllButton === 'function') syncICloudSyncAllButton();
       if (!_hasAnyRoots()) return;
       // Each loaded root renders as its own top-level node. Visual spacing
       // between roots is handled by CSS (.tree-node + .tree-node margin).
@@ -614,6 +615,55 @@
       try { if (typeof syncRepairIndicators === 'function') syncRepairIndicators(); } catch (_) { }
       // Note: counts are only populated for the Analyze dialog tree.
     }
+
+    /** Return every folder path currently in the workspace tree (deduplicated,
+     *  excluding internal _KESTREL_Rejects / .kestrel directories). */
+    function getAllWorkspaceFolderPaths() {
+      const out = [];
+      const seen = new Set();
+      function walk(node) {
+        if (!node || !node.path) return;
+        const base = String(node.path).replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+        if (base === '_KESTREL_Rejects' || base === '.kestrel') return;
+        const norm = _normRoot(node.path);
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          out.push(node.path);
+        }
+        if (Array.isArray(node.children)) {
+          for (const c of node.children) walk(c);
+        }
+      }
+      for (const root of _getAllRoots()) walk(root);
+      return out;
+    }
+
+    /** Show the sidebar "Sync with iCloud Photos…" button on macOS whenever at
+     *  least one folder is loaded in the workspace. */
+    function syncICloudSyncAllButton() {
+      const row = document.getElementById('treeICloudSyncAllRow');
+      if (!row) return;
+      const supported = Boolean(
+        typeof KestrelICloudPhotosSync !== 'undefined'
+        && window.pywebview?.api?.preview_icloud_photos_sync_batch
+        && (_appPlatform === 'macos' || /Mac/i.test(navigator.platform || ''))
+      );
+      row.classList.toggle('hidden', !(supported && _hasAnyRoots()));
+    }
+    window.getAllWorkspaceFolderPaths = getAllWorkspaceFolderPaths;
+    window.syncICloudSyncAllButton = syncICloudSyncAllButton;
+
+    document.getElementById('treeICloudSyncAll')?.addEventListener('click', () => {
+      if (typeof KestrelICloudPhotosSync === 'undefined' || !KestrelICloudPhotosSync.openBatch) return;
+      const paths = getAllWorkspaceFolderPaths();
+      if (!paths.length) {
+        if (typeof showToast === 'function') showToast(T('No folders loaded in workspace yet.'), 4000);
+        return;
+      }
+      KestrelICloudPhotosSync.openBatch(paths, () => {
+        if (typeof debouncedAutoLoad === 'function') debouncedAutoLoad();
+      });
+    });
 
     /** Update a single main-folder-tree row for `path` without re-rendering whole tree.
      *  Makes the node appear as having kestrel data (icon + checkbox) but does not

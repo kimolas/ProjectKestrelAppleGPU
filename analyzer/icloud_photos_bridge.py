@@ -24,7 +24,9 @@ from kestrel_analyzer.icloud_photos_sync import (
     PhotosBackend,
     SyncConfig,
     apply_icloud_sync,
+    apply_icloud_sync_batch,
     plan_icloud_sync,
+    plan_icloud_sync_batch,
 )
 from settings_utils import (
     error,
@@ -205,4 +207,92 @@ class ICloudPhotosBridgeMixin:
             return res
         except Exception as exc:
             error(f"[iCloudSync] apply error: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    def _validate_folder_list(self, folder_paths, context: str) -> List[str]:
+        raw = folder_paths if isinstance(folder_paths, (list, tuple)) else []
+        valid: List[str] = []
+        seen: set[str] = set()
+        for fp in raw:
+            if not isinstance(fp, str) or not fp.strip():
+                continue
+            root_real, err = self._validate_root_dir(fp, context=context, require_exists=True)
+            if err or not root_real:
+                continue
+            key = os.path.normcase(root_real)
+            if key in seen:
+                continue
+            seen.add(key)
+            valid.append(root_real)
+        return valid
+
+    def preview_icloud_photos_sync_batch(
+        self, folder_paths, options: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Dry-run 2-way iCloud Photos sync preview across all fully-analyzed workspace folders."""
+        try:
+            roots = self._validate_folder_list(folder_paths, context="preview_icloud_photos_sync_batch")
+            if not roots:
+                return {"success": False, "error": "No valid workspace folders provided."}
+            cfg = self._resolve_sync_config(options)
+            if isinstance(options, dict) and options.get("save_settings", True):
+                _persist_sync_config(cfg)
+            backend = self._get_icloud_backend()
+            if not backend.is_available():
+                return {
+                    "success": False,
+                    "supported": False,
+                    "error": "iCloud Photos sync is only available on macOS.",
+                }
+            ok, auth_msg = backend.ensure_authorized()
+            if not ok:
+                return {"success": False, "authorized": False, "error": auth_msg}
+            plan = plan_icloud_sync_batch(roots, cfg, backend)
+            out = plan.to_summary_dict()
+            out["success"] = True
+            out["authorized"] = True
+            return out
+        except Exception as exc:
+            error(f"[iCloudSync] batch preview error: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    def apply_icloud_photos_sync_batch(
+        self, folder_paths, options: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Apply 2-way iCloud Photos sync across all fully-analyzed workspace folders."""
+        try:
+            roots = self._validate_folder_list(folder_paths, context="apply_icloud_photos_sync_batch")
+            if not roots:
+                return {"success": False, "error": "No valid workspace folders provided."}
+            cfg = self._resolve_sync_config(options)
+            _persist_sync_config(cfg)
+            backend = self._get_icloud_backend()
+            if not backend.is_available():
+                return {
+                    "success": False,
+                    "supported": False,
+                    "error": "iCloud Photos sync is only available on macOS.",
+                }
+            ok, auth_msg = backend.ensure_authorized()
+            if not ok:
+                return {"success": False, "authorized": False, "error": auth_msg}
+            res = apply_icloud_sync_batch(
+                roots,
+                cfg,
+                backend,
+                reject_fn=lambda root, names: self.move_rejects_to_folder(root, names),
+                update_favorites_fn=self._mark_favorites_in_kestrel,
+            )
+            info(
+                f"[iCloudSync] batch ({res.get('synced_folders', 0)} folders, "
+                f"{len(res.get('skipped_folders', []))} skipped): "
+                f"imported={res.get('imported', 0)} "
+                f"pruned={res.get('pruned_from_icloud', 0)} "
+                f"rejected_local={res.get('rejected_in_kestrel', 0)} "
+                f"fav_up={res.get('favorites_to_icloud', 0)} "
+                f"fav_down={res.get('favorites_to_kestrel', 0)}"
+            )
+            return res
+        except Exception as exc:
+            error(f"[iCloudSync] batch apply error: {exc}")
             return {"success": False, "error": str(exc)}
