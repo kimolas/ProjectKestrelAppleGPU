@@ -106,6 +106,7 @@ _STEM_ALIASES: Dict[str, Sequence[str]] = {
     "bioclip2_image_int8": ("bioclip2", "bioclip2_image_int8"),
     "bioclip2_image_wdq16": ("bioclip2", "bioclip2_image_wdq16"),
     "siglip2_b16_image_int8": ("siglip2", "siglip2_b16_image_int8"),
+    "siglip2_b16_image_wdq": ("siglip2", "siglip2_b16_image_wdq"),
     "siglip2_b16_image_wdq16": ("siglip2", "siglip2_b16_image_wdq16"),
     "sam_hq_vit_tiny_encoder": ("sam_enc", "sam_hq_vit_tiny_encoder"),
     "sam_hq_vit_tiny_decoder": ("sam_dec", "sam_hq_vit_tiny_decoder"),

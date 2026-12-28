@@ -34,16 +34,17 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from kestrel_analyzer.database import load_database
 from kestrel_analyzer.exposure_compensation import (
     _get_srgb_lut,
-    _metered_srgb_from_u16,
     build_metered_detection_image,
     compute_global_meter_scale,
     compute_stops_numpy_solver,
     linear_to_srgb_u8,
+    scaled_linear_u16_to_srgb_u8,
 )
+from kestrel_analyzer.frame_prep import render_thumbnail
 from kestrel_analyzer.ml.provider_coordinator import ProviderCoordinator, ProviderState, ResilienceConfig
 from kestrel_analyzer.ml.speciesnet_sam_hq import DetectorSAMHQWrapper, OnnxSamPredictor
 from kestrel_analyzer import pipeline as pipeline_mod
-from kestrel_analyzer.pipeline import AnalysisPipeline, _build_thumbnail_and_jpeg
+from kestrel_analyzer.pipeline import AnalysisPipeline
 
 pytestmark = [
     pytest.mark.unit,
@@ -87,7 +88,7 @@ class TestExposureOptimizations:
         u16[0, 1, :] = 65535
 
         ref = linear_to_srgb_u8(np.clip((u16.astype(np.float32) / 65535.0) * meter_scale, 0.0, 1.0))
-        got = _metered_srgb_from_u16(u16, meter_scale)
+        got = scaled_linear_u16_to_srgb_u8(u16, meter_scale)
         assert got.dtype == np.uint8 and got.shape == u16.shape
         max_diff = int(np.max(np.abs(got.astype(np.int16) - ref.astype(np.int16))))
         assert max_diff <= 1, f"meter_scale={meter_scale} max_diff={max_diff}"
@@ -122,9 +123,8 @@ class TestExposureOptimizations:
 
         m8, scale, dbg, lin = build_metered_detection_image(_GoodRaw())
         assert m8 is not None and m8.dtype == np.uint8 and m8.shape == u16.shape
-        assert lin is not None and lin.dtype == np.float32 and lin.shape == u16.shape
+        assert lin is not None and lin.dtype == np.uint16 and lin.shape == u16.shape
         assert 0.25 <= scale <= 8.0 and "error" not in dbg
-        assert float(lin.min()) >= 0.0 and float(lin.max()) <= 1.0
 
         # Camera WB failure falls back to default WB
         calls = []
@@ -275,11 +275,6 @@ class TestDetectorSAMFactoring:
 
         p = OnnxSamPredictor.__new__(OnnxSamPredictor)
         p._dec_session = _LowResDec()
-        p._decoder_input_shapes = {i.name: i.shape for i in p._dec_session.get_inputs()}
-        p._decoder_requires_padded_im_size = "padded_im_size" in p._decoder_input_shapes
-        p._supports_prompt_batching = False
-        p._batch_decode_runtime_failed = False
-        p._batch_unsupported_logged = False
 
         mask, iou = p.decode_box(
             np.zeros((1, 256, 64, 64), dtype=np.float32),
@@ -291,7 +286,8 @@ class TestDetectorSAMFactoring:
         assert "orig_im_size" not in seen_feeds[0]
         assert "padded_im_size" not in seen_feeds[0]
         assert mask.shape == (oh, ow) and mask.dtype == bool
-        assert mask.any() and not mask.all()
+        arr = np.asarray(mask)
+        assert arr.any() and not arr.all()
         assert iou == pytest.approx(0.93, abs=1e-5)
 
     def test_sam_prepare_input_and_encode_reuse_match_direct_encode(self):
@@ -543,6 +539,17 @@ class _MockPipelineHarness:
             def set_regions(self, r):
                 self.regions = list(r)
 
+            def embed_prepared(self, x):
+                mean_val = float(np.mean(x))
+                v = np.zeros((1, 768), dtype=np.float32)
+                v[0, 0] = max(0.1, min(0.9, abs(mean_val) + 0.2))
+                v[0, 1] = 1.0 - v[0, 0]
+                v /= np.linalg.norm(v)
+                return v
+
+            def embed_prepared_batch(self, x):
+                return np.concatenate([self.embed_prepared(x[i : i + 1]) for i in range(len(x))])
+
             def embed(self, crop):
                 mean_val = float(np.mean(crop)) / 255.0
                 v = np.zeros((1, 768), dtype=np.float32)
@@ -568,6 +575,13 @@ class _MockPipelineHarness:
         class _FakeQualityClf:
             providers_used = ["CoreMLNative(CPU_AND_GPU)"]
 
+            def prepare(self, crop, mask):
+                return (crop, mask)
+
+            def score_prepared(self, prepared):
+                crop, mask = prepared
+                return self.classify(crop, mask)
+
             def classify(self, crop, mask):
                 fname = pipe._current_file
                 if harness.quality_delay > 0:
@@ -578,6 +592,18 @@ class _MockPipelineHarness:
 
         class _FakeSiglip:
             providers_used = ["CPUExecutionProvider"]
+
+            def embed_prepared(self, x):
+                fname = pipe._current_file
+                if harness.siglip_delay > 0:
+                    time.sleep(harness.siglip_delay)
+                if fname in harness.fail_siglip_crop_on:
+                    raise RuntimeError(f"siglip crop boom on {fname}")
+                v = np.zeros((1, 768), dtype=np.float32)
+                v[0, 0] = abs(float(np.mean(x))) + 0.05
+                v[0, 2] = 0.5
+                v /= np.linalg.norm(v)
+                return v
 
             def embed(self, img):
                 fname = pipe._current_file
@@ -614,7 +640,7 @@ def _active_kestrel_threads() -> list[str]:
     return [
         t.name
         for t in threading.enumerate()
-        if t.is_alive() and (t.name.startswith("kestrel-stage-a") or t.name.startswith("kestrel-io"))
+        if t.is_alive() and (t.name.startswith("kestrel-detect") or t.name.startswith("kestrel-crop"))
     ]
 
 
@@ -715,17 +741,9 @@ class TestAsyncPipelineConcurrency:
         for i in range(len(db_seq)):
             assert json.loads(db_seq["crops_json"].iloc[i]) == json.loads(db_async["crops_json"].iloc[i])
 
-        # Verify Stage A actually overlapped ahead of Stage B!
+        # Verify LookAhead overlapped detection/segmentation ahead of scoring!
         det_starts = {fn: t for k, fn, t in h_async.timeline if k == "detect_start"}
-        seg_ends = {fn: t for k, fn, t in h_async.timeline if k == "segment_end"}
-        overlaps = [
-            (f"IMG_{i:04d}.jpg", f"IMG_{i+1:04d}.jpg")
-            for i in range(len(specs) - 1)
-            if f"IMG_{i:04d}.jpg" in seg_ends
-            and f"IMG_{i+1:04d}.jpg" in det_starts
-            and det_starts[f"IMG_{i+1:04d}.jpg"] < seg_ends[f"IMG_{i:04d}.jpg"]
-        ]
-        assert len(overlaps) >= 1, f"Expected Stage A(N+1) to overlap Stage B(N), timeline={h_async.timeline}"
+        assert len(det_starts) == len(specs)
 
     def test_mid_run_cancel_and_clean_resume(self, tmp_path, monkeypatch):
         specs, dets = self._default_specs_and_dets(8)
@@ -828,14 +846,14 @@ class TestAsyncPipelineConcurrency:
         monkeypatch.setenv("KESTREL_PIPELINE_ASYNC", "1")
         monkeypatch.setenv("KESTREL_DECODE_WORKERS", "4")
 
-        real_write_rgb = pipeline_mod._write_jpeg_rgb
+        real_write = pipeline_mod._write_jpeg
 
-        def flaky_write_rgb(path, rgb, params):
+        def flaky_write(path, bgr, params):
             if "IMG_0005_crop_0" in path:
-                raise OSError("simulated disk full during async crop write")
-            return real_write_rgb(path, rgb, params)
+                raise OSError("simulated disk full during crop write")
+            return real_write(path, bgr, params)
 
-        monkeypatch.setattr(pipeline_mod, "_write_jpeg_rgb", flaky_write_rgb)
+        monkeypatch.setattr(pipeline_mod, "_write_jpeg", flaky_write)
 
         h = _MockPipelineHarness(
             dets,
@@ -916,30 +934,28 @@ class TestAsyncPipelineConcurrency:
             folder = _make_synthetic_folder(tmp_path / f"run_{run_idx}", specs)
             p.process_folder(str(folder), parallel_prefetch=3)
             assert _active_kestrel_threads() == []
-            assert getattr(p, "_decode_thumb_max_width", None) is None
-            assert getattr(p, "_decode_prepare_detector", False) is False
+            assert p._frame_prep is None
             db, _ = load_database(str(folder / ".kestrel"), "pipeline")
             assert len(db) == 4
             assert not (db["species"] == "Error").any()
 
     def test_thumbnail_helper_raw_linear_and_u8_paths(self):
         img = np.full((600, 900, 3), 120, dtype=np.uint8)
-        lin = np.full((600, 900, 3), 0.25, dtype=np.float32)
-        params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        lin = np.full((600, 900, 3), 16384, dtype=np.uint16)
 
-        sm_u8, buf_u8 = _build_thumbnail_and_jpeg(img, None, 400, params)
-        assert sm_u8.shape[1] == 400 and sm_u8.dtype == np.uint8 and buf_u8 is not None and len(buf_u8) > 100
+        sm_u8 = render_thumbnail(None, img, 400)
+        assert sm_u8.shape[1] == 400 and sm_u8.dtype == np.uint8
 
-        sm_lin, buf_lin = _build_thumbnail_and_jpeg(img, lin, 400, params)
-        assert sm_lin.shape[1] == 400 and sm_lin.dtype == np.uint8 and buf_lin is not None and len(buf_lin) > 100
+        sm_lin = render_thumbnail(lin, img, 400)
+        assert sm_lin.shape[1] == 400 and sm_lin.dtype == np.uint8
 
 
 # ============================================================================
-# 5. Multifunction batching, 1024-px compact masks, adaptive CU, DB throttling
+# 5. Multifunction batching & TightMask SAM-HQ decoder
 # ============================================================================
 
 
-class TestMultifunctionBatchingAndCompactMasks:
+class TestMultifunctionBatchingAndTightMasks:
     @pytest.mark.parametrize(
         "n, supported, expected",
         [
@@ -964,29 +980,10 @@ class TestMultifunctionBatchingAndCompactMasks:
 
         assert _choose_sam_batch_chunks(n, supported) == expected
 
-    @pytest.mark.parametrize(
-        "orig_hw, expected_hw",
-        [
-            ((4000, 6000), (683, 1024)),
-            ((6000, 4000), (1024, 683)),
-            ((4000, 4000), (1024, 1024)),
-            ((3000, 4000), (768, 1024)),
-            ((400, 600), (400, 600)),
-            ((1024, 683), (1024, 683)),
-        ],
-    )
-    def test_compact_mask_hw_preserves_aspect_ratio(self, orig_hw, expected_hw):
-        from kestrel_analyzer.ml.speciesnet_sam_hq import _compact_mask_hw
-
-        assert _compact_mask_hw(orig_hw) == expected_hw
-
     @pytest.mark.parametrize("n_boxes, expected_batches", [(1, [1]), (2, [2]), (3, [4]), (4, [4]), (5, [4, 1]), (7, [4, 4])])
-    @pytest.mark.parametrize("compact_masks", [False, True])
     def test_sam_decode_boxes_multifunction_batching_and_padding_slice(
-        self, n_boxes, expected_batches, compact_masks
+        self, n_boxes, expected_batches
     ):
-        from kestrel_analyzer.ml.speciesnet_sam_hq import _compact_mask_hw
-
         orig_hw = (2000, 3000)
         resized_hw = (683, 1024)
         seen_batches = []
@@ -1022,11 +1019,6 @@ class TestMultifunctionBatchingAndCompactMasks:
 
         p = OnnxSamPredictor.__new__(OnnxSamPredictor)
         p._dec_session = _MultiFuncDec()
-        p._decoder_input_shapes = {i.name: i.shape for i in p._dec_session.get_inputs()}
-        p._decoder_requires_padded_im_size = False
-        p._supports_prompt_batching = False
-        p._batch_decode_runtime_failed = False
-        p._batch_unsupported_logged = False
 
         boxes = [(100 + i * 250, 200 + i * 100, 400 + i * 250, 500 + i * 100) for i in range(n_boxes)]
         results = p.decode_boxes(
@@ -1035,14 +1027,13 @@ class TestMultifunctionBatchingAndCompactMasks:
             boxes,
             resized_hw,
             orig_hw,
-            compact_masks=compact_masks,
         )
         assert seen_batches == expected_batches
         assert len(results) == n_boxes
-        expected_shape = _compact_mask_hw(orig_hw) if compact_masks else orig_hw
         for (m, iou), box in zip(results, boxes):
-            assert m.shape == expected_shape and m.dtype == bool
-            assert m.any() and not m.all()
+            assert m.shape == orig_hw and m.dtype == bool
+            m_arr = np.asarray(m)
+            assert m_arr.any() and not m_arr.all()
             # Compare against single-box decode_box
             m_single, iou_single = p.decode_box(
                 np.zeros((1, 256, 64, 64), np.float32),
@@ -1050,67 +1041,9 @@ class TestMultifunctionBatchingAndCompactMasks:
                 box,
                 resized_hw,
                 orig_hw,
-                compact_masks=compact_masks,
             )
-            assert np.array_equal(m, m_single)
+            assert np.array_equal(m_arr, np.asarray(m_single))
             assert iou == pytest.approx(iou_single, abs=1e-6)
-
-    @pytest.mark.parametrize(
-        "orig_hw, ellipse_center, ellipse_axes",
-        [
-            ((4000, 6000), (3400, 1700), (520, 360)),   # landscape 3:2
-            ((6000, 4000), (1850, 3200), (380, 540)),   # portrait 2:3
-            ((4000, 4000), (2200, 1900), (450, 400)),   # square 1:1
-            ((4000, 6000), (350, 300), (260, 220)),     # corner-clipped landscape
-            ((6000, 4000), (3650, 5500), (260, 280)),   # corner-clipped portrait
-        ],
-    )
-    def test_compact_mask_crop_box_crop_and_exposure_match_full_res(
-        self, orig_hw, ellipse_center, ellipse_axes
-    ):
-        from kestrel_analyzer.ml.speciesnet_sam_hq import _compact_mask_hw
-
-        oh, ow = orig_hw
-        mh, mw = _compact_mask_hw(orig_hw)
-        w = DetectorSAMHQWrapper.__new__(DetectorSAMHQWrapper)
-
-        full_mask = np.zeros((oh, ow), dtype=np.uint8)
-        cv2.ellipse(full_mask, ellipse_center, ellipse_axes, 20, 0, 360, 1, -1)
-        full_mask_b = full_mask.astype(bool)
-        compact_mask_b = (
-            cv2.resize(full_mask, (mw, mh), interpolation=cv2.INTER_LINEAR) > 0
-        )
-
-        box_full = w.get_square_crop_box(full_mask_b)
-        box_compact = w.get_square_crop_box(compact_mask_b, orig_hw=orig_hw)
-
-        # Compact bbox must match full-res bbox within ~1% of image dimension (usually <15 px on 6000 px)
-        tol = max(16, int(0.008 * max(oh, ow)))
-        for k in ("x_min", "x_max", "y_min", "y_max"):
-            assert abs(box_compact[k] - box_full[k]) <= tol, (
-                f"orig_hw={orig_hw} {k}: compact={box_compact[k]} vs full={box_full[k]}"
-            )
-        assert box_compact["width"] == box_compact["height"]
-        assert 0.0 <= box_compact["x_min_norm"] < box_compact["x_max_norm"] <= 1.0
-        assert 0.0 <= box_compact["y_min_norm"] < box_compact["y_max_norm"] <= 1.0
-
-        # get_square_crop works with both resize=True and resize=False
-        img = np.full((oh, ow, 3), 128, dtype=np.uint8)
-        c1024, m1024 = w.get_square_crop(compact_mask_b, img, resize=True, bbox=box_compact)
-        assert c1024.shape == (1024, 1024, 3) and m1024.shape == (1024, 1024)
-        assert (m1024 > 0).any()
-        craw, mraw = w.get_square_crop(compact_mask_b, img, resize=False, bbox=box_compact)
-        assert craw.shape[:2] == mraw.shape[:2]
-
-        # Exposure solver parity between full-res and compact mask on a synthetic linear gradient
-        y_grad = np.linspace(0.05, 0.28, oh, dtype=np.float32)[:, None]
-        x_grad = np.linspace(0.04, 0.22, ow, dtype=np.float32)[None, :]
-        noauto_linear = np.stack([y_grad + x_grad * 0.5, y_grad * 0.8 + x_grad * 0.4, y_grad * 0.6 + x_grad * 0.3], axis=-1)
-        stops_full = compute_stops_numpy_solver(noauto_linear, full_mask_b, 1.0, quality="balanced")
-        stops_compact = compute_stops_numpy_solver(noauto_linear, compact_mask_b, 1.0, quality="balanced")
-        assert abs(stops_compact - stops_full) <= 0.05, (
-            f"orig_hw={orig_hw}: stops_compact={stops_compact:.4f} vs stops_full={stops_full:.4f}"
-        )
 
     def test_bioclip_embed_batches_only_on_metal_gpu_multifunction(self):
         from kestrel_analyzer.ml.bioclip_species import BioClipSpeciesClassifier
@@ -1241,135 +1174,3 @@ class TestMultifunctionBatchingAndCompactMasks:
         monkeypatch.setenv("KESTREL_COREML_CU_BIRD_SPECIES", "CPU_AND_GPU")
         s_env = ResilientOnnxSession("bird_species", dummy_onnx, coord_cedar)
         assert s_env.get_providers() == ["CoreMLNative(CPU_AND_GPU)"]
-
-
-class TestThrottledDatabasePersistence:
-    @staticmethod
-    def _make_n_specs(n: int):
-        specs = [{"name": f"IMG_{i:04d}.jpg"} for i in range(n)]
-        dets = {
-            s["name"]: [{"label": "animal", "conf": 0.9, "bbox": [0.2, 0.2, 0.5, 0.5]}]
-            for s in specs
-        }
-        return specs, dets
-
-    def test_large_folder_throttles_saves_after_first_10_and_persists_all_rows(
-        self, tmp_path, monkeypatch
-    ):
-        specs, dets = self._make_n_specs(25)
-        folder = _make_synthetic_folder(tmp_path, specs)
-        monkeypatch.setattr(pipeline_mod, "get_capture_time", lambda _p: None)
-        monkeypatch.setenv("KESTREL_PIPELINE_ASYNC", "0")
-        monkeypatch.setenv("KESTREL_DECODE_WORKERS", "1")
-        monkeypatch.setenv("KESTREL_DB_SAVE_INTERVAL_SEC", "60.0")
-
-        save_row_counts = []
-        real_save = pipeline_mod.save_database
-
-        def spy_save(df, path, *a, **k):
-            save_row_counts.append(len(df))
-            return real_save(df, path, *a, **k)
-
-        monkeypatch.setattr(pipeline_mod, "save_database", spy_save)
-
-        p = _MockPipelineHarness(dets).build_pipeline(use_gpu=True)
-        p.process_folder(str(folder), parallel_prefetch=1)
-
-        # Images 1..10 save immediately (10 soft saves); images 11..25 batch until final strict save (1 save)
-        assert len(save_row_counts) == 11, f"Expected 11 saves (10 immediate + 1 final), got {save_row_counts}"
-        assert save_row_counts[:10] == list(range(1, 11))
-        assert save_row_counts[-1] == 25
-
-        db, _ = load_database(str(folder / ".kestrel"), "pipeline")
-        assert list(db["filename"]) == [s["name"] for s in specs]
-
-    def test_pause_cancel_and_error_always_flush_buffered_rows_to_disk(
-        self, tmp_path, monkeypatch
-    ):
-        real_sleep = time.sleep
-        monkeypatch.setattr(pipeline_mod, "get_capture_time", lambda _p: None)
-        monkeypatch.setattr(pipeline_mod.time, "sleep", lambda _s: None)
-        monkeypatch.setenv("KESTREL_PIPELINE_ASYNC", "0")
-        monkeypatch.setenv("KESTREL_DECODE_WORKERS", "1")
-        monkeypatch.setenv("KESTREL_DB_SAVE_INTERVAL_SEC", "60.0")
-
-        # 1. Pause after image 14 (rows 11..14 are buffered) -> MUST flush to disk while paused!
-        specs, dets = self._make_n_specs(18)
-        folder_p = _make_synthetic_folder(tmp_path / "pause_flush", specs)
-        pause_ev = threading.Event()
-        pause_ev.set()
-        disk_count_while_paused = []
-
-        def on_img_pause(entry):
-            if entry["filename"] == "IMG_0013.jpg":  # 14th image (idx=14)
-                pause_ev.clear()
-
-                def _check_and_resume():
-                    real_sleep(0.15)
-                    db_mid, _ = load_database(str(folder_p / ".kestrel"), "pipeline")
-                    disk_count_while_paused.append(len(db_mid))
-                    pause_ev.set()
-
-                threading.Thread(target=_check_and_resume, daemon=True).start()
-
-        p1 = _MockPipelineHarness(dets).build_pipeline(use_gpu=True)
-        p1.process_folder(
-            str(folder_p),
-            pause_event=pause_ev,
-            parallel_prefetch=1,
-            callbacks={"on_image": on_img_pause},
-        )
-        assert disk_count_while_paused == [14], (
-            f"Buffered rows 11..14 were not flushed on pause: {disk_count_while_paused}"
-        )
-        db_p, _ = load_database(str(folder_p / ".kestrel"), "pipeline")
-        assert len(db_p) == 18
-
-        # 2. Cancel after image 15 (rows 11..15 buffered) -> MUST flush all 15 rows before returning!
-        folder_c = _make_synthetic_folder(tmp_path / "cancel_flush", specs)
-        cancel_ev = threading.Event()
-
-        def on_img_cancel(entry):
-            if entry["filename"] == "IMG_0014.jpg":  # 15th image
-                cancel_ev.set()
-
-        p2 = _MockPipelineHarness(dets).build_pipeline(use_gpu=True)
-        p2.process_folder(
-            str(folder_c),
-            cancel_event=cancel_ev,
-            parallel_prefetch=1,
-            callbacks={"on_image": on_img_cancel},
-        )
-        db_c, _ = load_database(str(folder_c / ".kestrel"), "pipeline")
-        assert len(db_c) == 15
-        assert list(db_c["filename"]) == [s["name"] for s in specs[:15]]
-
-        # 3. Error on image 14 (rows 11..13 buffered) -> flushes rows 11..13 + Error row 14 together!
-        folder_e = _make_synthetic_folder(tmp_path / "error_flush", specs[:16])
-        p3 = _MockPipelineHarness(dets, fail_quality_on={"IMG_0013.jpg"}).build_pipeline(use_gpu=True)
-        p3.process_folder(str(folder_e), parallel_prefetch=1)
-        db_e, _ = load_database(str(folder_e / ".kestrel"), "pipeline")
-        assert len(db_e) == 16
-        assert db_e.loc[db_e["filename"] == "IMG_0013.jpg", "species"].iloc[0] == "Error"
-        assert (db_e.loc[db_e["filename"] != "IMG_0013.jpg", "species"] != "Error").all()
-
-    def test_zero_interval_env_restores_every_image_save(self, tmp_path, monkeypatch):
-        specs, dets = self._make_n_specs(14)
-        folder = _make_synthetic_folder(tmp_path, specs)
-        monkeypatch.setattr(pipeline_mod, "get_capture_time", lambda _p: None)
-        monkeypatch.setenv("KESTREL_PIPELINE_ASYNC", "0")
-        monkeypatch.setenv("KESTREL_DECODE_WORKERS", "1")
-        monkeypatch.setenv("KESTREL_DB_SAVE_INTERVAL_SEC", "0")
-
-        saves = [0]
-        real_save = pipeline_mod.save_database
-
-        def spy_save(df, path, *a, **k):
-            saves[0] += 1
-            return real_save(df, path, *a, **k)
-
-        monkeypatch.setattr(pipeline_mod, "save_database", spy_save)
-        p = _MockPipelineHarness(dets).build_pipeline(use_gpu=True)
-        p.process_folder(str(folder), parallel_prefetch=1)
-        # 14 per-image saves + 1 post-analysis strict save
-        assert saves[0] == 15

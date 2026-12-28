@@ -5,6 +5,9 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
+from . import raw_develop
+from .mask_extent import mask_extent
+
 
 # ---------------------------------------------------------------------------
 # sRGB gamma LUT  (65 536 entries → uint8)
@@ -30,19 +33,53 @@ def _get_srgb_lut() -> np.ndarray:
     return _SRGB_LUT_U8
 
 
-_LUM_WEIGHTS_F32 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+def _take_u8(lut: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """``lut[idx]`` for a uint16 image, a few rows at a time.
+
+    NumPy widens the whole index array to int64 first, which for a full frame
+    is several hundred MB of traffic; small row blocks keep it in cache.
+    """
+    native = raw_develop.apply_lut(idx, lut)
+    if native is not None:
+        return native
+    out = np.empty(idx.shape, dtype=np.uint8)
+    for r in range(0, idx.shape[0], 64):
+        np.take(lut, idx[r:r + 64], out=out[r:r + 64], mode="clip")
+    return out
+
+
+def linear_u16_to_float(linear: np.ndarray) -> np.ndarray:
+    """Return a linear image as float32 [0, 1]; float input is passed through.
+
+    Decoded RAW frames stay uint16 (half the size of float32),
+    so callers convert only the crop they are about to do arithmetic on.
+    """
+    if linear.dtype == np.uint16:
+        return linear.astype(np.float32) / 65535.0
+    return linear
+
+
+def scaled_linear_u16_to_srgb_u8(linear_u16: np.ndarray, scale: float) -> np.ndarray:
+    """Multiply a uint16 linear image by *scale*, clip, and convert to sRGB uint8.
+
+    The result depends only on each 16-bit sample, so the arithmetic is done once
+    per possible value and applied as a lookup. Bit-identical to doing the same
+    float32 arithmetic on every pixel.
+    """
+    every_value = np.arange(65536, dtype=np.uint16)
+    lut = linear_to_srgb_u8(np.clip(linear_u16_to_float(every_value) * float(scale), 0.0, 1.0))
+    return _take_u8(lut, linear_u16)
 
 
 def linear_to_srgb_u8(linear: np.ndarray) -> np.ndarray:
-    """Convert linear float32 [0,1] array to sRGB uint8 via LUT."""
+    """Convert a linear image (float32 [0,1] or uint16) to sRGB uint8 via LUT."""
     lut = _get_srgb_lut()
+    if linear.dtype == np.uint16:
+        return _take_u8(lut, linear)
     arr = np.asarray(linear, dtype=np.float32)
-    # Clamp in float32 first so we convert directly to uint16 without an
-    # intermediate int32 array (~4 bytes/channel saved on full-res frames).
     scaled = np.clip(arr, np.float32(0.0), np.float32(1.0))
     scaled *= np.float32(65535.0)
     scaled += np.float32(0.5)
-    # Guard non-finite inputs (NaN stays NaN after np.clip) so uint16 cast is well-defined.
     if not np.isfinite(scaled).all():
         np.nan_to_num(scaled, copy=False, nan=0.0, posinf=65535.0, neginf=0.0)
     return lut[scaled.astype(np.uint16)]
@@ -102,34 +139,65 @@ def normalize_quality_name(quality: str) -> str:
 # Global meter scale  (used for detection image)
 # ---------------------------------------------------------------------------
 
+_LUMA_WEIGHTS = np.array([[0.2126, 0.7152, 0.0722]], dtype=np.float32)
+
+
+def _float_luminance(rgb: np.ndarray) -> np.ndarray:
+    return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+
+def _luminance_percentiles_u16(linear_u16: np.ndarray, percentiles) -> list[float]:
+    """``np.percentile`` of the float luminance, without sorting the whole frame."""
+    last = linear_u16.shape[0] * linear_u16.shape[1] - 1
+    positions = [q / 100.0 * last for q in percentiles]
+    ranks = sorted({min(int(p) + step, last) for p in positions for step in (0, 1)})
+    values = raw_develop.luminance_at_ranks(linear_u16, ranks)
+    if values is None:
+        values = _luminance_at_ranks(linear_u16, ranks)
+    at = dict(zip(ranks, values, strict=True))
+    # The list form interpolates in float64, as the float path's np.percentile call does.
+    return [
+        float(np.quantile(np.array([at[int(p)], at[min(int(p) + 1, last)]]), [p - int(p)])[0])
+        for p in positions
+    ]
+
+
+def _luminance_at_ranks(linear_u16: np.ndarray, ranks: list[int]) -> list[np.float32]:
+    """The float32 luminance values at these ranks of the sorted frame.
+
+    A histogram of rounded luminance finds which few levels hold each rank;
+    only the pixels at those levels are then compared at full precision.
+    """
+    lum16 = cv2.transform(linear_u16, _LUMA_WEIGHTS)
+    hist = cv2.calcHist([lum16], [0], None, [65536], [0, 65536]).ravel()
+    cumulative = np.cumsum(hist, dtype=np.int64)
+    pixels = linear_u16.reshape(-1, 3)
+    out = []
+    for k in ranks:
+        # One level either side covers rounding differences at the bin edges.
+        lo = max(int(np.searchsorted(cumulative, k, side="right")) - 1, 0)
+        hi = min(int(np.searchsorted(cumulative, k, side="right")) + 1, 65535)
+        near = np.flatnonzero(cv2.inRange(lum16, lo, hi) != 0)
+        below = int(cumulative[lo - 1]) if lo else 0
+        lum = _float_luminance(linear_u16_to_float(pixels[near]))
+        lum.partition(k - below)
+        out.append(lum[k - below])
+    return out
+
+
 def compute_global_meter_scale(
     noauto_linear_rgb: np.ndarray,
 ) -> Tuple[float, Dict[str, float]]:
     """Compute a global brightness scale so the scene has reasonable exposure.
 
-    Input must be truly linear float32 [0, 1] data (gamma=(1,1) decode).
+    Input must be truly linear data (gamma=(1,1) decode), float32 [0, 1] or uint16.
     Returns (meter_scale, debug_dict).
     """
-    src = noauto_linear_rgb
-    # On high-megapixel camera frames (>1 MP), uniform subsampling computes
-    # scene percentiles identically (within <0.001 scale) in a fraction of the time.
-    # Small images (<=1 MP, including all synthetic test arrays) stay exact.
-    if src.ndim == 3 and src.shape[2] >= 3:
-        n_px = int(src.shape[0]) * int(src.shape[1])
-        if n_px >= 12_000_000:
-            src = src[::4, ::4, :3]
-        elif n_px > 1_000_000:
-            src = src[::2, ::2, :3]
-        else:
-            src = src[..., :3]
-        lum = np.ascontiguousarray(src, dtype=np.float32).reshape(-1, 3) @ _LUM_WEIGHTS_F32
+    if noauto_linear_rgb.dtype == np.uint16:
+        p50, p90, p98 = _luminance_percentiles_u16(noauto_linear_rgb, (50, 90, 98))
     else:
-        lum = (
-            0.2126 * src[..., 0]
-            + 0.7152 * src[..., 1]
-            + 0.0722 * src[..., 2]
-        )
-    p50, p90, p98 = [float(x) for x in np.percentile(lum, [50, 90, 98])]
+        lum = _float_luminance(noauto_linear_rgb)
+        p50, p90, p98 = [float(x) for x in np.percentile(lum, [50, 90, 98])]
     eps = 1e-4
     # Fixed targets — we just want a reasonable scene exposure for detection
     target_p50, target_p90, target_p98 = 0.33, 0.72, 0.90
@@ -167,6 +235,7 @@ def _metered_srgb_from_u16(noauto16: np.ndarray, meter_scale: float) -> np.ndarr
 
 def build_metered_detection_image(
     raw_obj,
+    image_path: Optional[str] = None,
 ) -> Tuple[Optional[np.ndarray], float, Dict[str, Any], Optional[np.ndarray]]:
     """Decode RAW once, returning:
       (metered8, meter_scale, meter_debug, noauto_linear)
@@ -174,8 +243,12 @@ def build_metered_detection_image(
     - metered8:      uint8 RGB preview for detection / display
     - meter_scale:   global brightness scale factor
     - meter_debug:   diagnostic dict
-    - noauto_linear: float32 [0,1] truly-linear full-res array; reused for all
-                     per-bird numpy corrections — no second rawpy call needed
+    - noauto_linear: uint16 truly-linear full-res array; reused for all per-bird
+                     numpy corrections (see linear_u16_to_float) — no second
+                     rawpy call needed
+
+    *image_path* names the file's format, which decides whether the faster native
+    develop may be used; without it LibRaw does the whole decode.
     """
     def _decode(use_camera_wb: bool) -> np.ndarray:
         kwargs: Dict[str, Any] = {
@@ -188,22 +261,16 @@ def build_metered_detection_image(
         return raw_obj.postprocess(**kwargs)
 
     try:
-        try:
-            noauto16 = _decode(use_camera_wb=True)
-        except Exception:
-            # Some RAW files (manual WB, certain bodies) have no stored camera WB
-            # coefficients — fall back to rawpy's default daylight WB.
-            noauto16 = _decode(use_camera_wb=False)
-        if noauto16.dtype == np.uint16:
-            noauto_linear = noauto16.astype(np.float32)
-            noauto_linear *= np.float32(1.0 / 65535.0)
-            meter_scale, meter_debug = compute_global_meter_scale(noauto_linear)
-            metered8 = _metered_srgb_from_u16(noauto16, meter_scale)
-        else:
-            noauto_linear = np.clip(noauto16.astype(np.float32) / 65535.0, 0.0, 1.0)
-            meter_scale, meter_debug = compute_global_meter_scale(noauto_linear)
-            metered_linear = np.clip(noauto_linear * meter_scale, 0.0, 1.0)
-            metered8 = linear_to_srgb_u8(metered_linear)
+        noauto_linear = raw_develop.develop_linear(raw_obj, image_path)
+        if noauto_linear is None:
+            try:
+                noauto_linear = _decode(use_camera_wb=True)
+            except Exception:
+                # Some RAW files (manual WB, certain bodies) have no stored camera WB
+                # coefficients — fall back to rawpy's default daylight WB.
+                noauto_linear = _decode(use_camera_wb=False)
+        meter_scale, meter_debug = compute_global_meter_scale(noauto_linear)
+        metered8 = scaled_linear_u16_to_srgb_u8(noauto_linear, meter_scale)
         return metered8, meter_scale, meter_debug, noauto_linear
     except Exception as exc:
         return None, 1.0, {"error": str(exc), "meter_scale": 1.0}, None
@@ -283,31 +350,24 @@ def compute_stops_numpy_solver(
     MAX_DARKEN       = float(cfg["MAX_DARKEN"])
 
     try:
-        # --- build mask bool ---
-        mask_bool = np.asarray(mask, dtype=bool)
-        if not mask_bool.any():
+        # --- bounding box of the mask ---
+        mask_bool = mask if hasattr(mask, "extent") else np.asarray(mask, dtype=bool)
+        area, c0, r0, c1, r1 = mask_extent(mask_bool)
+        if area == 0:
             return 0.0
 
-        # --- extract crop bounding box (supports compact masks smaller than noauto_linear) ---
         mh, mw = mask_bool.shape[:2]
         ih, iw = noauto_linear.shape[:2]
-        rows = np.any(mask_bool, axis=1)
-        cols = np.any(mask_bool, axis=0)
-        r0, r1 = int(np.argmax(rows)), int(len(rows) - 1 - np.argmax(rows[::-1]))
-        c0, c1 = int(np.argmax(cols)), int(len(cols) - 1 - np.argmax(cols[::-1]))
-        r1 += 1
-        c1 += 1
-
         if (mh, mw) == (ih, iw):
-            crop_linear = noauto_linear[r0:r1, c0:c1]
-            crop_mask = mask_bool[r0:r1, c0:c1]
+            crop_linear = linear_u16_to_float(noauto_linear[r0:r1, c0:c1])
+            crop_mask = mask.data if hasattr(mask, "extent") else mask_bool[r0:r1, c0:c1]
         else:
             nr0 = max(0, min(ih - 1, int(round(r0 * ih / mh))))
             nr1 = max(nr0 + 1, min(ih, int(round(r1 * ih / mh))))
             nc0 = max(0, min(iw - 1, int(round(c0 * iw / mw))))
             nc1 = max(nc0 + 1, min(iw, int(round(c1 * iw / mw))))
-            crop_linear = noauto_linear[nr0:nr1, nc0:nc1]
-            crop_mask = mask_bool[r0:r1, c0:c1]
+            crop_linear = linear_u16_to_float(noauto_linear[nr0:nr1, nc0:nc1])
+            crop_mask = mask.data if hasattr(mask, "extent") else mask_bool[r0:r1, c0:c1]
 
         # --- downsample for solver iterations ---
         ch, cw = crop_linear.shape[:2]
@@ -429,6 +489,8 @@ def apply_exposure_crop_numpy(
     """
     r0, c0, r1, c1 = crop_bbox
     crop = noauto_linear[r0:r1, c0:c1]
+    if crop.dtype == np.uint16:
+        return scaled_linear_u16_to_srgb_u8(np.ascontiguousarray(crop), total_scale)
     corrected = np.clip(crop * float(total_scale), 0.0, 1.0)
     return linear_to_srgb_u8(corrected)
 

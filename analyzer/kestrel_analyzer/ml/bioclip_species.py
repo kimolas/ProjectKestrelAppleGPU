@@ -239,48 +239,50 @@ class BioClipSpeciesClassifier:
 
     # ------------------------------------------------------------------ inference
 
-    def embed(self, images) -> np.ndarray:
-        """L2-normalised float32 embeddings, one row per RGB uint8 image."""
-        if self.session is None:
-            raise RuntimeError("image tower not loaded (text-only classifier)")
-        if isinstance(images, np.ndarray) and images.ndim == 3:
-            images = [images]
-        n = len(images)
-        if n == 0:
-            return np.zeros((0, int(self.text_emb.shape[1])), dtype=np.float32)
-
-        # Static FP16 CoreML Metal GPU multifunction batching (b1/b2/b4):
-        # Unlike dynamically-quantised int8 ONNX (where DynamicQuantizeLinear
-        # couples batch items via one shared activation scale), FP16 CoreML
-        # treats every crop independently (cos=0.999997 vs B=1) and saves
-        # ~10-15% on multi-bird GPU frames. Each additional multifunction handle
-        # maps ~600 MB of Metal buffers, so keep 8 GB Macs on B=1 (override via
-        # KESTREL_BIOCLIP_BATCH=0/1). On ANE (where B=1 is already fastest)
-        # and on CPU int8 ONNX, always run one crop per call.
+    def _should_use_multifunction_batch(self, n: int) -> bool:
+        """True when static FP16 CoreML Metal GPU multifunction batching (b1/b2/b4) should run."""
+        if n <= 1:
+            return False
         supported = tuple(getattr(self.session, "supported_batch_sizes", (1,)))
+        if len(supported) <= 1:
+            return False
         get_provs = getattr(self.session, "get_providers", None)
         provs = list(get_provs()) if callable(get_provs) else list(self.providers_used or [])
+        if not any("CPU_AND_GPU" in str(p) for p in provs):
+            return False
         batch_env = os.environ.get("KESTREL_BIOCLIP_BATCH", "").strip().lower()
         if batch_env in {"0", "false", "no", "off"}:
-            ram_ok = False
-        elif batch_env in {"1", "true", "yes", "on"}:
-            ram_ok = True
-        else:
-            try:
-                ram_gb = (
-                    os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-                ) / (1024.0 ** 3)
-            except Exception:
-                ram_gb = 16.0
-            ram_ok = ram_gb >= 14.0
-        use_batch = (
-            n > 1
-            and ram_ok
-            and len(supported) > 1
-            and any("CPU_AND_GPU" in str(p) for p in provs)
-        )
-        if use_batch:
-            prepped = np.stack([preprocess(im) for im in images], axis=0)
+            return False
+        if batch_env in {"1", "true", "yes", "on"}:
+            return True
+        try:
+            ram_gb = (
+                os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            ) / (1024.0 ** 3)
+        except Exception:
+            ram_gb = 16.0
+        return ram_gb >= 14.0
+
+    def embed_prepared(self, x) -> np.ndarray:
+        """``embed`` for one image already through ``preprocess`` (``[1, 3, H, W]``)."""
+        if self.session is None:
+            raise RuntimeError("image tower not loaded (text-only classifier)")
+        emb = self.session.run(None, {self._input_name: x})[0].astype(np.float32)
+        return emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
+
+    def embed_prepared_batch(self, prepped: np.ndarray) -> np.ndarray:
+        """``embed`` for ``[N, 3, H, W]`` already-preprocessed crops.
+
+        Uses static FP16 CoreML Metal GPU multifunction batching (b1/b2/b4) when
+        available, and one crop per run otherwise.
+        """
+        if self.session is None:
+            raise RuntimeError("image tower not loaded (text-only classifier)")
+        n = int(len(prepped))
+        if n == 0:
+            return np.zeros((0, int(self.text_emb.shape[1])), dtype=np.float32)
+        if self._should_use_multifunction_batch(n):
+            supported = tuple(getattr(self.session, "supported_batch_sizes", (1,)))
             desc_sizes = sorted((b for b in supported if b >= 1), reverse=True)
             chunks = []
             idx = 0
@@ -292,15 +294,25 @@ class BioClipSpeciesClassifier:
                 )
                 idx += bsz
             emb = np.concatenate(chunks, axis=0).astype(np.float32)
-        else:
-            # One crop per run for int8 ONNX (avoids DynamicQuantizeLinear batch
-            # coupling) and ANE (where B=1 is already optimal).
-            emb = np.concatenate([
-                self.session.run(None, {self._input_name: preprocess(im)[None]})[0]
-                for im in images
-            ]).astype(np.float32)
-        emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
-        return emb
+            emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
+            return emb
+        return np.concatenate([self.embed_prepared(prepped[i : i + 1]) for i in range(n)])
+
+    def embed(self, images) -> np.ndarray:
+        """L2-normalised float32 embeddings, one row per RGB uint8 image."""
+        if isinstance(images, np.ndarray) and images.ndim == 3:
+            images = [images]
+        n = len(images)
+        if n == 0:
+            return np.zeros((0, int(self.text_emb.shape[1])), dtype=np.float32)
+
+        if self._should_use_multifunction_batch(n):
+            prepped = np.stack([preprocess(im) for im in images], axis=0)
+            return self.embed_prepared_batch(prepped)
+
+        # One crop per run for int8 ONNX (DynamicQuantizeLinear couples batch
+        # items) and ANE (where B=1 is already optimal).
+        return np.concatenate([self.embed_prepared(preprocess(im)[None]) for im in images])
 
     def scores_from_embedding(self, emb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(allowed_row_indices, probabilities)`` for one embedding."""
