@@ -53,6 +53,7 @@
     nothingDeleted: T('Nothing is deleted.'),
     keepCulling: T('Keep culling'),
     finishCulling: T('Finish culling'),
+    finishAndReturn: T('Finish culling & return to library'),
     working: T('Working…'),
     savingStep: T('Saving decisions'),
     metaStep: T('Writing photo metadata'),
@@ -400,14 +401,15 @@
         <span class="cm-muted cmd-footnote">${escapeHtml(TEXT.nothingDeleted)}</span>
         <button type="button" class="k-btn--quiet" data-do="close">${escapeHtml(TEXT.keepCulling)}</button>
         <button type="button" data-do="end">${escapeHtml(TEXT.finishCulling)}</button>
-        <button type="button" class="primary" data-do="next">${fill(TEXT.startPass, { n: ses.current + 1 })}</button>
+        <button type="button" data-do="next">${fill(TEXT.startPass, { n: ses.current + 1 })}</button>
+        <button type="button" class="primary" data-do="end_exit">${escapeHtml(TEXT.finishAndReturn)}</button>
       </div>`;
   }
 
   function openFinish() {
     openDialog('md', finishHtml(), (act) => {
       if (act === 'close') closeDialog();
-      else if (act === 'end' || act === 'next') endPass(act === 'next');
+      else if (act === 'end' || act === 'next' || act === 'end_exit') endPass(act);
     });
   }
 
@@ -451,7 +453,9 @@
     }
   }
 
-  async function endPass(next) {
+  async function endPass(mode) {
+    const next = mode === 'next' || mode === true;
+    const exitAfter = mode === 'end_exit';
     const st = S();
     const ses = st.session;
     const api = window.pywebview.api;
@@ -533,7 +537,15 @@
     CM().rebuild();
     CM().render();
     closeDialog();
-    if (next) startNextPass(); else openEnded();
+    if (next) {
+      startNextPass();
+    } else if (exitAfter) {
+      const doneText = `${fill(TEXT.endedTitle, { n: ses.passes.length })}: ${passLine(record).replace(/<[^>]+>/g, '')}`;
+      showToast(doneText, 4500);
+      CM().exit();
+    } else {
+      openEnded();
+    }
   }
 
   function startNextPass() {
