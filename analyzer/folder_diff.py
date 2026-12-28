@@ -260,8 +260,10 @@ def compute_folder_diff(root: str, scan_subfolders: bool = True) -> dict:
                 )
 
     # A database row for a JPEG that is STILL on disk and now paired with a
-    # metadata-compatible RAW in ``disk_sizes`` is superseded by its RAW, not
-    # deleted. Avoid flagging it as missing/deleted in the repair UI.
+    # metadata-compatible RAW in ``disk_sizes`` is covered by its RAW (reused
+    # without re-analysis), not deleted — and the RAW is already covered rather
+    # than unanalyzed "new".
+    covered_new_raws: set[str] = set()
     if raw_missing:
         on_disk_candidates = [
             name for name, _ in raw_missing
@@ -277,12 +279,15 @@ def compute_folder_diff(root: str, scan_subfolders: bool = True) -> dict:
                 j for j, r in paired_j2r.items() if r in disk_sizes
             }
             if superseded_jpegs:
+                covered_new_raws = {paired_j2r[j] for j in superseded_jpegs}
                 raw_missing = [
                     (n, s) for n, s in raw_missing if n not in superseded_jpegs
                 ]
 
     raw_new: List[tuple] = [
-        (name, size) for name, size in entries if name not in db_sizes
+        (name, size)
+        for name, size in entries
+        if name not in db_sizes and name not in covered_new_raws
     ]
 
     # Culled originals live in _KESTREL_Rejects. The culling flow removes their

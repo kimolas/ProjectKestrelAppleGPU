@@ -1339,10 +1339,15 @@ class AnalysisPipeline:
             _all_stores = [st for st in (emb_store, sig_crop_store, frame_store) if st is not None]
 
             # If a previously analysed JPEG now has a metadata-compatible RAW
-            # partner in the same folder, merge its user decisions (auto-keep
-            # if either RAW or JPEG was accepted; union favorites/best) into
-            # the RAW row and retire the superseded JPEG row.
-            _paired_jpeg_carryover: Dict[str, dict] = {}
+            # partner in the same folder, reuse its analysis without
+            # re-analyzing the RAW:
+            #   * Both in DB -> merge user tags (accept if either accepted;
+            #     reject only if both rejected; union favorite/best) onto RAW
+            #     and drop the duplicate JPEG row.
+            #   * Only JPEG in DB -> promote the JPEG row in-place to the RAW
+            #     (keeping species/quality/crops/exports/embeddings and
+            #     updating file_size to the RAW's size) so the RAW is skipped
+            #     by analysis rather than re-analyzed.
             if not database.empty and "filename" in database.columns:
                 from .raw_jpeg_pair import (
                     merge_paired_dataframe_rows,
@@ -1357,19 +1362,27 @@ class AnalysisPipeline:
                     _paired_jpegs = set(_paired_jpeg_to_raw.keys())
                     _paired_mask = database["filename"].astype(str).isin(_paired_jpegs)
                     if bool(_paired_mask.any()):
-                        _dropped_jpegs = [
+                        _affected_jpegs = [
                             str(fn)
                             for fn in database.loc[_paired_mask, "filename"].values
                         ]
-                        database, _paired_jpeg_carryover = merge_paired_dataframe_rows(
+                        database, _promoted_map = merge_paired_dataframe_rows(
                             database,
                             _paired_jpeg_to_raw,
                             only_when_raw_present=False,
+                            promote_unpaired_raws=True,
+                            raw_sizes=disk_sizes,
                         )
-                        self._save_database_soft(database, db_path, "paired_jpeg_prune")
+                        self._save_database_soft(database, db_path, "paired_jpeg_reconcile")
+                        _dropped_only = [
+                            fn for fn in _affected_jpegs if fn not in _promoted_map
+                        ]
                         for _st in _all_stores:
-                            _st.remove(_dropped_jpegs)
-                        # Also fold paired JPEG ratings/scenes into scenedata.json if present.
+                            if _promoted_map:
+                                _st.rename(_promoted_map)
+                            if _dropped_only:
+                                _st.remove(_dropped_only)
+                        # Also fold/promote paired JPEG ratings & scenes in scenedata.json.
                         _sd_path = os.path.join(kestrel_dir, SCENEDATA_FILENAME)
                         if os.path.isfile(_sd_path):
                             try:
@@ -1388,10 +1401,10 @@ class AnalysisPipeline:
                             self._log_path,
                             {
                                 "level": "info",
-                                "event": "paired_jpeg_rows_pruned",
+                                "event": "paired_jpeg_rows_reconciled",
                                 "folder": folder,
-                                "count": len(_dropped_jpegs),
-                                "carryover_raws": len(_paired_jpeg_carryover),
+                                "merged_dropped": len(_dropped_only),
+                                "promoted_to_raw": len(_promoted_map),
                             },
                         )
 
@@ -1625,13 +1638,6 @@ class AnalysisPipeline:
                 nonlocal database, pending_rows, db_dirty
                 if not pending_rows:
                     return
-                if _paired_jpeg_carryover:
-                    for _row in pending_rows:
-                        _carried = _paired_jpeg_carryover.pop(str(_row.get("filename", "")), None)
-                        if _carried:
-                            for _k, _v in _carried.items():
-                                if _k != "rating" and _v:
-                                    _row[_k] = _v
                 rows_df = pd.DataFrame(pending_rows)
                 pending_rows = []
                 if database.empty:

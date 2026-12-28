@@ -205,16 +205,50 @@ def inspect_folder(path: str) -> Dict[str, int | str | bool]:
                 try:
                     df = pd.read_csv(db_path, usecols=['filename', 'species'])
                     df['filename'] = df['filename'].astype(str)
-                    df = df[df['filename'].isin(files_set)]
-                    processed = int(len(df))
+                    db_names = set(df['filename'].values)
+                    direct_mask = df['filename'].isin(files_set)
+                    covered_raws = set(df.loc[direct_mask, 'filename'].values)
+                    processed = len(covered_raws)
                     if 'species' in df.columns:
-                        errored = int((df['species'].astype(str) == 'Error').sum())
+                        errored = int((direct_mask & (df['species'].astype(str) == 'Error')).sum())
+                    # Also count a RAW as processed when its metadata-paired
+                    # JPEG is already in the database (reused without re-analysis).
+                    if processed < total:
+                        from kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs
+
+                        raw_to_jpegs, _ = resolve_raw_jpeg_pairs(
+                            [n for n in os.listdir(root) if os.path.isfile(os.path.join(root, n))],
+                            folder=root,
+                        )
+                        err_names = (
+                            set(df.loc[df['species'].astype(str) == 'Error', 'filename'].values)
+                            if 'species' in df.columns
+                            else set()
+                        )
+                        for r_fn, j_list in raw_to_jpegs.items():
+                            if r_fn in files_set and r_fn not in covered_raws:
+                                hit_jpgs = [j for j in j_list if j in db_names]
+                                if hit_jpgs:
+                                    processed += 1
+                                    if all(j in err_names for j in hit_jpgs):
+                                        errored += 1
                 except Exception:
                     # Fall back to filename-only read or load_database
                     try:
                         df = pd.read_csv(db_path, usecols=['filename'])
                         processed_set = set(df['filename'].astype(str).values)
                         processed = sum(1 for f in files if f in processed_set)
+                        if processed < total:
+                            from kestrel_analyzer.raw_jpeg_pair import resolve_raw_jpeg_pairs
+
+                            raw_to_jpegs, _ = resolve_raw_jpeg_pairs(
+                                [n for n in os.listdir(root) if os.path.isfile(os.path.join(root, n))],
+                                folder=root,
+                            )
+                            for r_fn, j_list in raw_to_jpegs.items():
+                                if r_fn in files_set and r_fn not in processed_set:
+                                    if any(j in processed_set for j in j_list):
+                                        processed += 1
                     except Exception:
                         try:
                             db, _ = load_database(kestrel_dir, analyzer_name='visualizer-inspector')

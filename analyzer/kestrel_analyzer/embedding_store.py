@@ -321,6 +321,30 @@ class EmbeddingStore:
         except Exception as e:
             self._warn(f"remove failed: {type(e).__name__}: {e}")
 
+    def rename(self, mapping: Dict[str, str]) -> None:
+        """Rekey live embedding rows from old filename -> new filename.
+
+        If ``new_fn`` already has live rows, ``old_fn`` is simply removed so
+        the existing target rows stay intact. Append-only and crash-safe.
+        """
+        if not self._ok or not mapping:
+            return
+        try:
+            for old_fn, new_fn in mapping.items():
+                old_fn, new_fn = str(old_fn), str(new_fn)
+                if not old_fn or not new_fn or old_fn == new_fn:
+                    continue
+                rows = self._live.get(old_fn)
+                if not rows:
+                    continue
+                if new_fn not in self._live:
+                    self._append_line(new_fn, rows)
+                    self._live[new_fn] = dict(rows)
+                self._append_line(old_fn, {})
+                self._live.pop(old_fn, None)
+        except Exception as e:
+            self._warn(f"rename failed: {type(e).__name__}: {e}")
+
     def compact(self, keep_filenames: Optional[Iterable[str]] = None) -> None:
         """Rewrite only live rows (optionally restricted to ``keep_filenames``)."""
         if not self._ok:

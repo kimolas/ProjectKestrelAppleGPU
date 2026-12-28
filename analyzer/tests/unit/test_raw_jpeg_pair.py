@@ -470,9 +470,11 @@ class TestAutoKeepTagMerge:
         assert merge_cull_decision("accept", "verified", "", "") == ("accept", "verified")
         # Both accepted -> strongest origin wins (manual > verified > auto)
         assert merge_cull_decision("accept", "verified", "accept", "manual") == ("accept", "manual")
-        # Neither accepted, at least one rejected -> reject with strongest origin
+        # Both rejected -> reject with strongest origin (manual > verified > auto)
         assert merge_cull_decision("reject", "auto", "reject", "manual") == ("reject", "manual")
-        assert merge_cull_decision("", "", "reject", "verified") == ("reject", "verified")
+        # Only ONE side rejected and the other unreviewed -> do NOT auto-reject!
+        assert merge_cull_decision("", "", "reject", "verified") == ("", "")
+        assert merge_cull_decision("reject", "manual", "", "") == ("", "")
         # Both untagged
         assert merge_cull_decision("", "", "", "") == ("", "")
 
@@ -558,29 +560,74 @@ class TestAutoKeepTagMerge:
         assert "3" not in saved_sd["scenes"]
         assert saved_sd["scenes"]["1"]["image_filenames"] == ["DSC04001.ARW"]
 
-    def test_carryover_when_jpeg_analyzed_before_arw_arrives(self):
-        import pandas as pd
+    def test_zero_reanalyze_promotion_when_jpeg_analyzed_before_arw_arrives(self, api, tmp_path):
+        import json
+        import numpy as np
+        from kestrel_analyzer.embedding_store import EmbeddingStore, load_embeddings
 
-        df = pd.DataFrame([
-            {
-                "filename": "DSC05086.jpg",
-                "species": "Eurasian Eagle-Owl",
-                "culled": "accept",
-                "culled_origin": "manual",
-                "favorite": "1",
-                "best": "",
-            }
-        ])
-        pruned, carryover = merge_paired_dataframe_rows(
-            df,
-            {"DSC05086.jpg": "DSC05086(1).ARW"},
-            only_when_raw_present=False,
+        # Pair 1: JPEG was accepted + favorited; ARW arrives later -> promote as accept, no re-analysis
+        arw1 = _write_arw(tmp_path / "DSC05086(1).ARW", dt_original="2023:04:08 16:21:07")
+        _write_jpg(tmp_path / "DSC05086.jpg", dt_original="2023:04:08 16:21:06")
+        # Pair 2: JPEG was rejected (not moved), ARW never reviewed -> promote with culled='' (don't reject!)
+        arw2 = _write_arw(tmp_path / "DSC05087.ARW", dt_original="2023:04:08 16:22:07")
+        _write_jpg(tmp_path / "DSC05087.jpg", dt_original="2023:04:08 16:22:07")
+
+        kdir = tmp_path / ".kestrel"
+        kdir.mkdir()
+        (kdir / "kestrel_database.csv").write_text(
+            "\r\n".join([
+                "filename,species,quality,file_size,culled,culled_origin,favorite,best",
+                "DSC05086.jpg,Eurasian Eagle-Owl,0.92,1234,accept,manual,1,",
+                "DSC05087.jpg,Bald Eagle,0.41,1234,reject,manual,,",
+            ]) + "\r\n",
+            encoding="utf-8",
         )
-        assert pruned.empty
-        assert carryover["DSC05086(1).ARW"] == {
-            "culled": "accept",
-            "culled_origin": "manual",
-            "favorite": "1",
-            "best": "",
-        }
+        (kdir / "kestrel_scenedata.json").write_text(
+            json.dumps({
+                "version": "2.0",
+                "image_ratings": {"DSC05086.jpg": 5},
+                "scenes": {"1": {"scene_id": "1", "image_filenames": ["DSC05086.jpg", "DSC05087.jpg"]}},
+            }),
+            encoding="utf-8",
+        )
+
+        # Folder inspector counts both ARWs as ALREADY processed (zero re-analysis!)
+        info = folder_inspector.inspect_folder(str(tmp_path))
+        assert info["total"] == 2
+        assert info["processed"] == 2
+
+        # Folder diff sees zero missing and zero unanalyzed new files
+        diff = folder_diff.compute_folder_diff(str(tmp_path), scan_subfolders=False)
+        assert diff["missing"] == []
+        assert diff["new"] == []
+        assert diff["has_drift"] is False
+
+        # read_kestrel_csv promotes both JPEG rows in-place to the ARWs
+        res = api.read_kestrel_csv(str(tmp_path))
+        assert res["success"] is True
+        by_name = {r["filename"]: r for r in csv.DictReader(io.StringIO(res["data"]))}
+        assert sorted(by_name.keys()) == ["DSC05086(1).ARW", "DSC05087.ARW"]
+        assert by_name["DSC05086(1).ARW"]["species"] == "Eurasian Eagle-Owl"
+        assert by_name["DSC05086(1).ARW"]["file_size"] == str(arw1.stat().st_size)
+        assert by_name["DSC05086(1).ARW"]["culled"] == "accept"
+        assert by_name["DSC05086(1).ARW"]["culled_origin"] == "manual"
+        assert by_name["DSC05086(1).ARW"]["favorite"] == "1"
+        # Single-sided reject cleared on promotion (cannot have rejected both yet!)
+        assert by_name["DSC05087.ARW"]["file_size"] == str(arw2.stat().st_size)
+        assert by_name["DSC05087.ARW"]["culled"] == ""
+        assert by_name["DSC05087.ARW"]["culled_origin"] == ""
+
+        # read_kestrel_scenedata promotes ratings & scenes to ARWs
+        sd = api.read_kestrel_scenedata(str(tmp_path))["data"]
+        assert sd["image_ratings"] == {"DSC05086(1).ARW": 5}
+        assert sd["scenes"]["1"]["image_filenames"] == ["DSC05086(1).ARW", "DSC05087.ARW"]
+
+        # EmbeddingStore.rename preserves vectors under promoted ARW filename
+        store = EmbeddingStore(str(kdir), model="test-model", dim=4)
+        vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        store.put("DSC05086.jpg", {0: vec})
+        store.rename({"DSC05086.jpg": "DSC05086(1).ARW"})
+        keys, mat, _ = load_embeddings(str(kdir), model="test-model", dim=4)
+        assert keys == [("DSC05086(1).ARW", 0)]
+        assert np.allclose(mat[0], vec, atol=1e-3)
 

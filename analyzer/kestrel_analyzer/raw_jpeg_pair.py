@@ -951,11 +951,13 @@ def merge_cull_decision(
 ) -> tuple[str, str]:
     """Combine cull status for a paired RAW + JPEG with an auto-keep rule.
 
-    If **either** the RAW or the JPEG was accepted (``culled == 'accept'``),
-    the merged photo is kept (``'accept'``), using the highest-confidence
-    origin among the accepting side(s) (``manual`` > ``verified`` > ``auto``).
-    Otherwise, if either was rejected, returns ``'reject'`` with the strongest
-    rejecting origin; if neither was tagged, returns ``('', '')``.
+    * If **either** the RAW or the JPEG was accepted (``culled == 'accept'``),
+      the merged photo is kept (``'accept'``), using the highest-confidence
+      origin among the accepting side(s) (``manual`` > ``verified`` > ``auto``).
+    * It is marked ``'reject'`` **only** if **both** sides were rejected
+      (using the strongest rejecting origin).
+    * If one side was rejected and the other was unreviewed (``''``), returns
+      ``('', '')`` so a pair is never auto-rejected unless both were rejected.
     """
     rc = _norm_cell_str(raw_culled).lower()
     ro = _norm_cell_str(raw_origin).lower()
@@ -971,14 +973,12 @@ def merge_cull_decision(
         best_origin = max(accept_origins, key=lambda o: _CULL_ORIGIN_RANK.get(o, 0))
         return "accept", best_origin
 
-    reject_origins = []
-    if rc == "reject":
-        reject_origins.append(ro)
-    if jc == "reject":
-        reject_origins.append(jo)
-    if reject_origins:
-        best_origin = max(reject_origins, key=lambda o: _CULL_ORIGIN_RANK.get(o, 0))
+    if rc == "reject" and jc == "reject":
+        best_origin = max((ro, jo), key=lambda o: _CULL_ORIGIN_RANK.get(o, 0))
         return "reject", best_origin
+
+    if rc == "reject" or jc == "reject":
+        return "", ""
 
     # Preserve non-standard non-empty status if present on either side.
     if rc:
@@ -1041,14 +1041,26 @@ def merge_paired_dataframe_rows(
     df,
     jpeg_to_raw: dict[str, str],
     *,
-    only_when_raw_present: bool = True,
+    only_when_raw_present: bool = False,
+    promote_unpaired_raws: bool = True,
+    raw_sizes: dict[str, int] | None = None,
 ):
-    """Merge paired JPEG user tags into their RAW rows and drop the JPEG rows.
+    """Merge paired JPEG rows into their owning RAW rows (without re-analysis).
 
-    Returns ``(merged_df, carryover_by_raw)`` where ``carryover_by_raw`` maps
-    RAW filenames that are NOT yet in ``df`` (only populated when
-    ``only_when_raw_present=False``) to the merged user tags salvaged from
-    their pruned paired JPEG(s).
+    * When **both** the RAW row and the paired JPEG row exist in ``df``:
+      merges user tags (``culled`` / ``culled_origin`` with auto-keep if either
+      accepted and reject only if both rejected; union of ``favorite``/``best``;
+      higher ``rating``) onto the RAW row and drops the duplicate JPEG row.
+    * When only the paired JPEG row exists in ``df`` and ``promote_unpaired_raws``
+      is True (and ``only_when_raw_present`` is False): **promotes** the JPEG
+      row in-place to ``raw_fn`` (keeping all existing species/quality/crop/
+      export analysis results so the RAW never needs to be re-analyzed!),
+      updates ``file_size`` when ``raw_sizes`` is provided, and applies the
+      same merge rule against an unreviewed RAW (keeps ``accept``/favorites,
+      never auto-rejects).
+
+    Returns ``(merged_df, promoted_map)`` where ``promoted_map`` maps each
+    promoted ``jpeg_fn -> raw_fn`` (for rekeying embedding stores / scenedata).
     """
     if df.empty or "filename" not in df.columns or not jpeg_to_raw:
         return df, {}
@@ -1066,8 +1078,12 @@ def merge_paired_dataframe_rows(
         if out[c].dtype != object:
             out[c] = out[c].astype(object)
 
+    has_size_col = "file_size" in out.columns
+    size_is_str = has_size_col and out["file_size"].dtype == object
+
     drop_indices = set()
-    carryover_by_raw: dict[str, dict] = {}
+    promoted_map: dict[str, str] = {}
+    promoted_raw_idx: dict[str, object] = {}
 
     def _extract_user_dict(row_idx) -> dict:
         return {c: _norm_cell_str(out.at[row_idx, c]) for c in present_user_cols}
@@ -1088,25 +1104,54 @@ def merge_paired_dataframe_rows(
                 if jpg_merged
                 else _extract_user_dict(j_idx)
             )
-            drop_indices.add(j_idx)
 
         if raw_rows:
+            for j_idx in jpg_rows:
+                drop_indices.add(j_idx)
             for r_idx in raw_rows:
                 raw_fields = _extract_user_dict(r_idx)
                 combined = merge_paired_user_fields(raw_fields, jpg_merged)
                 for col, val in combined.items():
                     if col in out.columns:
                         out.at[r_idx, col] = val
-        elif jpg_merged and any(v for v in jpg_merged.values()):
-            prev = carryover_by_raw.get(raw_fn)
-            carryover_by_raw[raw_fn] = (
-                merge_paired_user_fields(prev, jpg_merged) if prev else jpg_merged
-            )
+        elif promote_unpaired_raws:
+            # Promote the first JPEG row in place to represent the RAW so the
+            # RAW reuses the existing ML analysis without re-analyzing.
+            target_idx = promoted_raw_idx.get(raw_fn)
+            if target_idx is None:
+                target_idx = jpg_rows[0]
+                promoted_raw_idx[raw_fn] = target_idx
+                out.at[target_idx, "filename"] = raw_fn
+                if has_size_col and raw_sizes is not None and raw_fn in raw_sizes:
+                    sz = raw_sizes[raw_fn]
+                    if sz is not None and sz >= 0:
+                        out.at[target_idx, "file_size"] = str(sz) if size_is_str else sz
+                # Merge against an unreviewed RAW: keeps accept/favorites,
+                # clears single-sided reject (cannot have rejected both yet).
+                combined = merge_paired_user_fields({}, jpg_merged)
+                for col, val in combined.items():
+                    if col in out.columns:
+                        out.at[target_idx, col] = val
+                for extra_idx in jpg_rows[1:]:
+                    drop_indices.add(extra_idx)
+                promoted_map[jpg_fn] = raw_fn
+            else:
+                # Another JPEG for the same RAW was already promoted; merge into it.
+                cur_fields = _extract_user_dict(target_idx)
+                combined = merge_paired_user_fields(cur_fields, jpg_merged)
+                for col, val in combined.items():
+                    if col in out.columns:
+                        out.at[target_idx, col] = val
+                for j_idx in jpg_rows:
+                    drop_indices.add(j_idx)
+        else:
+            for j_idx in jpg_rows:
+                drop_indices.add(j_idx)
 
     if drop_indices:
         out = out.loc[~out.index.isin(drop_indices)].copy()
 
-    return out, carryover_by_raw
+    return out, promoted_map
 
 
 def merge_paired_scenedata(

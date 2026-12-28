@@ -2199,7 +2199,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
 
     @classmethod
     def _merge_paired_jpegs_in_scenedata(cls, root_dir: str, scenedata: dict) -> dict:
-        """Fold paired JPEG ratings and scene entries into their owning RAW."""
+        """Fold/promote paired JPEG ratings and scene entries into their owning RAW."""
         if not isinstance(scenedata, dict):
             return scenedata
         all_names: set[str] = set()
@@ -2214,7 +2214,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                         all_names.add(str(fn))
         if not all_names:
             return scenedata
-        jpeg_to_raw = cls._paired_jpeg_map_for_filenames(root_dir, all_names, all_names)
+        jpeg_to_raw = cls._paired_jpeg_map_with_disk(root_dir, all_names)
         if not jpeg_to_raw:
             return scenedata
         try:
@@ -2222,7 +2222,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 from kestrel_analyzer.raw_jpeg_pair import merge_paired_scenedata
             except ImportError:
                 from analyzer.kestrel_analyzer.raw_jpeg_pair import merge_paired_scenedata  # type: ignore[no-redef]
-            return merge_paired_scenedata(scenedata, jpeg_to_raw, active_raws=all_names)
+            return merge_paired_scenedata(scenedata, jpeg_to_raw, active_raws=None)
         except Exception as exc:
             warn(f'[API] paired RAW+JPEG scenedata merge failed: {exc}')
             return scenedata
@@ -7233,14 +7233,36 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         """Return JPEG filenames in ``filenames`` paired with a RAW in ``active_raws``."""
         return set(cls._paired_jpeg_map_for_filenames(root_dir, filenames, active_raws).keys())
 
-    def _filter_paired_jpeg_rows_from_csv(self, root_dir: str, csv_text: str) -> str:
-        """Combine paired JPEG rows into their RAW rows when both are in the CSV.
+    @classmethod
+    def _paired_jpeg_map_with_disk(cls, root_dir: str, names) -> dict[str, str]:
+        """Resolve ``{jpeg_fn: raw_fn}`` across ``names`` AND on-disk RAWs in ``root_dir``.
 
-        Merges user decisions onto the RAW row with an auto-keep rule (if
-        either the RAW or the JPEG was accepted, the merged RAW is kept as
-        ``accept``; ``favorite`` / ``best`` are unioned and higher ratings
-        win), then hides the duplicate paired JPEG row so only the RAW is
-        displayed in the UI.
+        Allows an already-analyzed JPEG row to be promoted to its on-disk RAW
+        without re-analyzing the RAW, while staying O(1) when ``names`` has no
+        JPEG entries.
+        """
+        jpg_exts = {str(e).lower() for e in (_JPEG_EXTENSIONS or [])}
+        if not any(os.path.splitext(str(fn))[1].lower() in jpg_exts for fn in names):
+            return {}
+        combined = set(str(fn) for fn in names)
+        if root_dir and os.path.isdir(root_dir):
+            try:
+                for entry in os.listdir(root_dir):
+                    if os.path.splitext(entry)[1].lower() in _RAW_EXTENSION_SET:
+                        combined.add(entry)
+            except OSError:
+                pass
+        return cls._paired_jpeg_map_for_filenames(root_dir, combined, combined)
+
+    def _filter_paired_jpeg_rows_from_csv(self, root_dir: str, csv_text: str) -> str:
+        """Combine or promote paired JPEG rows into their RAW rows in the CSV.
+
+        * Both RAW and JPEG in CSV: merges user decisions onto the RAW row
+          (accept if either accepted; reject only if both rejected; union
+          favorite/best; max rating) and hides the duplicate JPEG row.
+        * Only JPEG in CSV while its metadata-paired RAW is on disk: promotes
+          the JPEG row in-place to the RAW so the UI displays the RAW without
+          requiring re-analysis.
         """
         if not csv_text or '\n' not in csv_text:
             return csv_text
@@ -7251,18 +7273,32 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         if df.empty or 'filename' not in df.columns:
             return csv_text
         names = [str(x) for x in df['filename'].values]
-        jpeg_to_raw = self._paired_jpeg_map_for_filenames(root_dir, names, set(names))
+        jpeg_to_raw = self._paired_jpeg_map_with_disk(root_dir, names)
         if not jpeg_to_raw:
             return csv_text
+        # Collect on-disk file sizes for any RAWs that will be promoted in-place.
+        raw_sizes: dict[str, int] = {}
+        if root_dir and os.path.isdir(root_dir):
+            name_set = set(names)
+            for r in set(jpeg_to_raw.values()):
+                if r not in name_set:
+                    try:
+                        raw_sizes[r] = os.path.getsize(os.path.join(root_dir, r))
+                    except OSError:
+                        pass
         try:
             try:
                 from kestrel_analyzer.raw_jpeg_pair import merge_paired_dataframe_rows
             except ImportError:
                 from analyzer.kestrel_analyzer.raw_jpeg_pair import merge_paired_dataframe_rows  # type: ignore[no-redef]
-            merged_df, _ = merge_paired_dataframe_rows(
-                df, jpeg_to_raw, only_when_raw_present=True
+            merged_df, promoted_map = merge_paired_dataframe_rows(
+                df,
+                jpeg_to_raw,
+                only_when_raw_present=False,
+                promote_unpaired_raws=True,
+                raw_sizes=raw_sizes,
             )
-            if len(merged_df) == len(df):
+            if len(merged_df) == len(df) and not promoted_map:
                 return csv_text
             return merged_df.to_csv(index=False, lineterminator='\r\n')
         except Exception as exc:
