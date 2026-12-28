@@ -677,3 +677,138 @@ class TestClassifyChanges:
         plan = plan_regroup(one_pond_folder())
         assert plan["stats"]["unchanged_scenes"] == plan["stats"]["proposed_scene_count"]
         assert all(s["change"] == CHANGE_SAME for s in plan["current"] + plan["proposed"])
+
+
+class TestEmbeddingAndOrientationRegroup:
+    def test_split_on_orientation_false_keeps_rotated_burst_together(self):
+        rows = [
+            burst_row("a.ARW", "2026-05-01T09:00:00", orientation="landscape"),
+            burst_row("b.ARW", "2026-05-01T09:00:01", orientation="portrait"),
+            burst_row("c.ARW", "2026-05-01T09:00:02", orientation="landscape"),
+        ]
+        out = compute_groups(rows, group_within_seconds=5, split_on_orientation=False)
+        assert scenes_of(out) == [3]
+
+    def test_embedding_similarity_groups_burst_and_splits_scene_change(self):
+        from kestrel_analyzer.regroup import DEFAULT_EMBEDDING_CUT, map_embedding_threshold
+
+        assert map_embedding_threshold(0.0) == pytest.approx(0.0)
+        assert map_embedding_threshold(0.5) == pytest.approx(DEFAULT_EMBEDDING_CUT)
+        assert map_embedding_threshold(1.0) > DEFAULT_EMBEDDING_CUT
+
+        rows = [
+            {**burst_row("a.ARW", "2026-05-01T09:00:00"), "scene_count": "1"},
+            {**burst_row("b.ARW", "2026-05-01T09:00:05"), "scene_count": "2", "embedding_similarity": 0.94},
+            {**burst_row("c.ARW", "2026-05-01T09:00:12"), "scene_count": "3", "embedding_similarity": 0.56},
+            {**burst_row("d.ARW", "2026-05-01T09:00:15"), "scene_count": "4", "embedding_similarity": 0.92},
+        ]
+        plan = plan_regroup(
+            rows,
+            group_within_seconds=1.0,
+            similarity_threshold=0.5,
+            split_on_orientation=False,
+            similarity_source="auto",
+        )
+        assert plan["stats"]["effective_similarity_source"] == "embedding"
+        assert plan["stats"]["embedding_pairs"] == 3
+        assert [s["size"] for s in plan["proposed"]] == [2, 2]
+        assert plan["proposed"][1]["detail"]["kind"] == "embedding"
+
+    def test_akaze_source_ignores_embedding_similarity(self):
+        rows = [
+            {**burst_row("a.ARW", "2026-05-01T09:00:00"), "scene_count": "1"},
+            {**burst_row("b.ARW", "2026-05-01T09:00:10"), "scene_count": "1", "embedding_similarity": 0.20},
+        ]
+        plan = plan_regroup(rows, similarity_threshold=0.5, similarity_source="akaze")
+        assert plan["stats"]["effective_similarity_source"] == "akaze"
+        assert [s["size"] for s in plan["proposed"]] == [2]
+
+    def test_apply_folder_regroup_on_disk_migrates_scenedata_and_clears_stale_confirmed(self, tmp_path):
+        import json
+        import numpy as np
+        import pandas as pd
+        from kestrel_analyzer.ml import siglip
+        from kestrel_analyzer.regroup import apply_folder_regroup_on_disk, preview_folder_regroup_on_disk
+
+        kdir = tmp_path / ".kestrel"
+        kdir.mkdir()
+        df = pd.DataFrame([
+            {
+                "filename": "DSC0001.ARW", "capture_time": "2026-05-01T09:00:00",
+                "orientation": "landscape", "feature_similarity": -1.0,
+                "feature_confidence": -1.0, "color_similarity": -1.0,
+                "color_confidence": -1.0, "scene_count": "1", "culled": "accept",
+            },
+            {
+                "filename": "DSC0002.ARW", "capture_time": "2026-05-01T09:00:04",
+                "orientation": "portrait", "feature_similarity": -1.0,
+                "feature_confidence": -1.0, "color_similarity": -1.0,
+                "color_confidence": -1.0, "scene_count": "2", "culled": "reject",
+            },
+            {
+                "filename": "DSC0003.ARW", "capture_time": "2026-05-01T09:01:00",
+                "orientation": "landscape", "feature_similarity": -1.0,
+                "feature_confidence": -1.0, "color_similarity": -1.0,
+                "color_confidence": -1.0, "scene_count": "3", "culled": "accept",
+            },
+        ])
+        df.to_csv(kdir / "kestrel_database.csv", index=False)
+
+        store = siglip.open_store(str(kdir), slot=siglip.FRAME_SLOT)
+        v1 = np.zeros(768, dtype=np.float32); v1[0] = 1.0
+        v2 = np.zeros(768, dtype=np.float32); v2[0] = 0.98; v2[1] = 0.19
+        v3 = np.zeros(768, dtype=np.float32); v3[2] = 1.0
+        store.put("DSC0001.ARW", {0: v1})
+        store.put("DSC0002.ARW", {0: v2})
+        store.put("DSC0003.ARW", {0: v3})
+
+        (kdir / "kestrel_scenedata.json").write_text(json.dumps({
+            "scenes": {
+                "1": {"scene_id": "1", "image_filenames": ["DSC0001.ARW"], "name": "A", "status": "accepted"},
+                "2": {"scene_id": "2", "image_filenames": ["DSC0002.ARW"], "name": "B", "status": "accepted"},
+                "3": {"scene_id": "3", "image_filenames": ["DSC0003.ARW"], "name": "Heron", "status": "accepted"},
+            }
+        }))
+        (kdir / "cull_session.json").write_text(json.dumps({
+            "version": 1, "current": 1, "confirmed": ["1", "2", "3"], "cuts": {"1": 1}, "passes": [{"accepted": 2}]
+        }))
+
+        prev = preview_folder_regroup_on_disk(str(kdir), split_on_orientation=False)
+        assert prev["current_scene_count"] == 3
+        assert prev["proposed_scene_count"] == 2
+        assert prev["changed"] is True
+
+        res = apply_folder_regroup_on_disk(str(kdir), split_on_orientation=False)
+        assert res["changed"] is True
+        assert res["proposed_scene_count"] == 2
+
+        out_df = pd.read_csv(kdir / "kestrel_database.csv")
+        assert list(out_df["scene_count"].astype(str)) == ["1", "1", "2"]
+        assert list(out_df["culled"]) == ["accept", "reject", "accept"]
+
+        out_sd = json.loads((kdir / "kestrel_scenedata.json").read_text())
+        # Scene 1 merged from old 1+2 -> reset; Scene 2 matches old 3 -> inherited!
+        assert out_sd["scenes"]["1"]["status"] == "pending"
+        assert out_sd["scenes"]["2"]["name"] == "Heron"
+        assert out_sd["scenes"]["2"]["status"] == "accepted"
+
+        out_cs = json.loads((kdir / "cull_session.json").read_text())
+        assert out_cs["confirmed"] == []
+        assert out_cs["cuts"] == {}
+        assert len(out_cs["passes"]) == 1
+
+    def test_scene_grouping_default_does_not_split_on_orientation(self, monkeypatch):
+        import numpy as np
+        from kestrel_analyzer import scene_grouping
+
+        monkeypatch.setattr(scene_grouping, "compute_capture_time_gap", lambda a, b: 0.5)
+        f1 = scene_grouping.Frame("a.ARW", "a.ARW", np.zeros((40, 60, 3), dtype=np.uint8), "landscape")
+        f2 = scene_grouping.Frame("b.ARW", "b.ARW", np.zeros((60, 40, 3), dtype=np.uint8), "portrait")
+        rules = scene_grouping.SceneRules(1.0, 0.0)
+        assert rules.split_on_orientation is False
+        res = scene_grouping.compare(f1, f2, rules)
+        assert res["similar"] is True
+
+        strict_rules = scene_grouping.SceneRules(1.0, 0.0, split_on_orientation=True)
+        res_strict = scene_grouping.compare(f1, f2, strict_rules)
+        assert res_strict["similar"] is False

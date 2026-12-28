@@ -604,6 +604,7 @@
       _treeFlatOrder = [];
       container.innerHTML = '';
       if (typeof syncICloudSyncAllButton === 'function') syncICloudSyncAllButton();
+      if (typeof syncRegroupAllButton === 'function') syncRegroupAllButton();
       if (!_hasAnyRoots()) return;
       // Each loaded root renders as its own top-level node. Visual spacing
       // between roots is handled by CSS (.tree-node + .tree-node margin).
@@ -650,8 +651,20 @@
       );
       row.classList.toggle('hidden', !(supported && _hasAnyRoots()));
     }
+    /** Show the sidebar "Regroup all folders…" button whenever at least one
+     *  folder is loaded in the workspace. */
+    function syncRegroupAllButton() {
+      const row = document.getElementById('treeRegroupAllRow');
+      if (!row) return;
+      const supported = Boolean(
+        typeof openBatchRegroupDialog === 'function'
+        && window.pywebview?.api?.regroup_folders_batch_preview
+      );
+      row.classList.toggle('hidden', !(supported && _hasAnyRoots()));
+    }
     window.getAllWorkspaceFolderPaths = getAllWorkspaceFolderPaths;
     window.syncICloudSyncAllButton = syncICloudSyncAllButton;
+    window.syncRegroupAllButton = syncRegroupAllButton;
 
     document.getElementById('treeICloudSyncAll')?.addEventListener('click', () => {
       if (typeof KestrelICloudPhotosSync === 'undefined' || !KestrelICloudPhotosSync.openBatch) return;
@@ -663,6 +676,16 @@
       KestrelICloudPhotosSync.openBatch(paths, () => {
         if (typeof debouncedAutoLoad === 'function') debouncedAutoLoad();
       });
+    });
+
+    document.getElementById('treeRegroupAll')?.addEventListener('click', () => {
+      if (typeof openBatchRegroupDialog !== 'function') return;
+      const paths = getAllWorkspaceFolderPaths();
+      if (!paths.length) {
+        if (typeof showToast === 'function') showToast(T('No folders loaded in workspace yet.'), 4000);
+        return;
+      }
+      openBatchRegroupDialog(paths);
     });
 
     /** Update a single main-folder-tree row for `path` without re-rendering whole tree.

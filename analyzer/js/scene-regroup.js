@@ -46,10 +46,44 @@
       const groupWithin = parseFloat(_regroupEl('regroupGroupWithin')?.value);
       const splitAfter = parseFloat(_regroupEl('regroupSplitAfter')?.value);
       const similarity = parseFloat(_regroupEl('regroupSimilarity')?.value);
+      const splitOrientation = !!_regroupEl('regroupSplitOrientation')?.checked;
+      const source = _regroupEl('regroupSimilaritySource')?.value || 'auto';
       return {
         group_within_seconds: Number.isFinite(groupWithin) ? Math.max(0, groupWithin) : 1.0,
         split_after_seconds: Number.isFinite(splitAfter) ? Math.max(0, splitAfter) : 0,
         similarity_threshold: Number.isFinite(similarity) ? Math.max(0, Math.min(1, similarity)) : 0.5,
+        split_on_orientation: splitOrientation,
+        similarity_source: source,
+      };
+    }
+
+    function _regroupRememberControls(opts) {
+      if (!opts) return;
+      const patch = {
+        regroup_group_within_seconds: opts.group_within_seconds,
+        regroup_split_after_seconds: opts.split_after_seconds,
+        regroup_similarity_threshold: opts.similarity_threshold,
+        regroup_split_on_orientation: !!opts.split_on_orientation,
+        regroup_similarity_source: opts.similarity_source || 'auto',
+      };
+      try {
+        if (typeof loadSettings === 'function' && typeof saveSettings === 'function') {
+          const s = loadSettings();
+          Object.assign(s, patch);
+          saveSettings(s);
+        }
+      } catch (e) { console.warn('[regroup] remember settings', e); }
+      window.pywebview?.api?.save_settings_data?.(patch)?.catch?.(e => console.warn('[regroup] save settings', e));
+    }
+
+    function _regroupSavedDefaults(fallbackGroupWithin = 1.0, fallbackSplitAfter = 0.0) {
+      const read = (k, d) => (typeof getSetting === 'function' ? getSetting(k, d) : d);
+      return {
+        group_within_seconds: Number(read('regroup_group_within_seconds', fallbackGroupWithin)),
+        split_after_seconds: Number(read('regroup_split_after_seconds', fallbackSplitAfter)),
+        similarity_threshold: Number(read('regroup_similarity_threshold', 0.5)),
+        split_on_orientation: Boolean(read('regroup_split_on_orientation', false)),
+        similarity_source: String(read('regroup_similarity_source', 'auto') || 'auto'),
       };
     }
 
@@ -91,7 +125,7 @@
       if (d.kind === 'time') {
         return T('time gap {gap} > {threshold} threshold', { gap: _regroupFormatGap(d.value), threshold: _regroupFormatGap(d.threshold) });
       }
-      if (d.kind === 'feature' || d.kind === 'color') {
+      if (d.kind === 'feature' || d.kind === 'color' || d.kind === 'embedding') {
         return T('similarity {value} < {threshold} threshold', { value: Number(d.value).toFixed(2), threshold: Number(d.threshold).toFixed(2) });
       }
       if (d.kind === 'orientation') {
@@ -111,11 +145,42 @@
       return { cls: 'merged', text: T('Will be joined with other photos') };
     }
 
-    function _regroupSimilarityNote(control) {
-      if (control <= 0.001) return T('Never split on appearance — only time and rotation start a new scene.');
+    function _regroupSimilarityNote(control, effectiveSource, splitOrientation) {
+      if (control <= 0.001) {
+        return splitOrientation
+          ? T('Never split on appearance — only time and rotation start a new scene.')
+          : T('Never split on appearance — only time gaps start a new scene.');
+      }
+      if (effectiveSource === 'embedding') {
+        if (Math.abs(control - 0.5) < 0.001) return T('Balanced SigLIP 2 visual grouping (cosine 0.80) — keeps bursts together and splits real scene changes.');
+        if (control < 0.5) return T('Looser SigLIP 2 grouping — combines wider bursts and longer pauses into fewer scenes.');
+        return T('Stricter SigLIP 2 grouping — images must look very alike to stay in one scene.');
+      }
       if (Math.abs(control - 0.5) < 0.001) return T('As analyzed — reproduces the grouping this folder already has.');
       if (control < 0.5) return T('More forgiving than the analysis — scenes will tend to join up.');
       return T('Stricter than the analysis — images must look more alike to stay in one scene.');
+    }
+
+    function _regroupUpdateScoredNote(prepared, opts) {
+      const scoreNote = _regroupEl('regroupScoredNote');
+      if (!scoreNote || !prepared) return;
+      const total = Math.max(0, (prepared.image_count || 0) - 1);
+      const emb = prepared.embedding_pairs || 0;
+      const scored = prepared.scored_pairs || 0;
+      const useEmb = opts.similarity_source === 'embedding' || (opts.similarity_source === 'auto' && emb > 0);
+      if (total === 0) {
+        scoreNote.textContent = '';
+        scoreNote.title = '';
+      } else if (useEmb) {
+        const msg = T('SigLIP 2 visual similarity covers {emb} of {total} photo pairs (no re-analysis).', { emb, total });
+        scoreNote.textContent = msg;
+        scoreNote.title = msg;
+      } else {
+        const full = T('Appearance was measured for {scored} of {total} image pairs. The rest were grouped by the burst rule during analysis and carry no score, so only the time settings can separate them.',
+          { scored, total });
+        scoreNote.textContent = T('Appearance measured for {scored} of {total} pairs; the similarity control only acts on those.', { scored, total });
+        scoreNote.title = full;
+      }
     }
 
     /** Rows for one folder, in the order the pipeline walked them. */
@@ -177,29 +242,30 @@
         _regroupPrepared = res;
         _regroupOrder = Array.isArray(res.order) ? res.order : [];
 
-        // Open on the settings this folder was analyzed with, so the first
-        // preview reproduces its current grouping and any difference the user
-        // then sees is a difference they asked for.
+        // Open on the user's saved regroup defaults (falling back to the
+        // folder's analyzed settings) with orientation split off by default.
+        const saved = _regroupSavedDefaults(
+          res.analyzed_group_within ?? 1.0,
+          res.analyzed_split_after ?? 0
+        );
         const gw = _regroupEl('regroupGroupWithin');
-        if (gw) gw.value = String(res.analyzed_group_within ?? 1.0);
+        if (gw) gw.value = String(Number.isFinite(saved.group_within_seconds) ? saved.group_within_seconds : (res.analyzed_group_within ?? 1.0));
         const sa = _regroupEl('regroupSplitAfter');
-        if (sa) sa.value = String(res.analyzed_split_after ?? 0);
+        if (sa) sa.value = String(Number.isFinite(saved.split_after_seconds) ? saved.split_after_seconds : (res.analyzed_split_after ?? 0));
         const sim = _regroupEl('regroupSimilarity');
-        if (sim) sim.value = '0.5';
+        if (sim) sim.value = String(Number.isFinite(saved.similarity_threshold) ? saved.similarity_threshold : 0.5);
+        const ori = _regroupEl('regroupSplitOrientation');
+        if (ori) ori.checked = !!saved.split_on_orientation;
+        const srcEl = _regroupEl('regroupSimilaritySource');
+        if (srcEl) srcEl.value = saved.similarity_source || 'auto';
 
-        const scoreNote = _regroupEl('regroupScoredNote');
-        if (scoreNote) {
-          const scored = res.scored_pairs || 0;
-          const total = scored + (res.unscored_pairs || 0);
-          const full = total === 0
-            ? ''
-            : T('Appearance was measured for {scored} of {total} image pairs. The rest were grouped by the burst rule during analysis and carry no score, so only the time settings can separate them.',
-              { scored, total });
-          scoreNote.textContent = total === 0
-            ? ''
-            : T('Appearance measured for {scored} of {total} pairs; the similarity control only acts on those.', { scored: scored, total: total });
-          scoreNote.title = full;
+        const applyAllBtn = _regroupEl('regroupApplyAllBtn');
+        if (applyAllBtn) {
+          const allPaths = typeof window.getAllWorkspaceFolderPaths === 'function' ? window.getAllWorkspaceFolderPaths() : [];
+          applyAllBtn.classList.toggle('hidden', !(allPaths.length > 1 && window.pywebview?.api?.regroup_folders_batch_preview));
         }
+
+        _regroupUpdateScoredNote(res, _regroupControls());
         _regroupRefreshPreview(true);
       } catch (e) {
         console.error('[regroup] prepare failed', e);
@@ -234,8 +300,10 @@
       if (splitLabel) splitLabel.textContent = _regroupFormatDuration(opts.split_after_seconds);
       const simLabel = _regroupEl('regroupSimilarityVal');
       if (simLabel) simLabel.textContent = opts.similarity_threshold.toFixed(2);
+      const effSrc = (opts.similarity_source === 'embedding' || (opts.similarity_source === 'auto' && (_regroupPrepared?.embedding_pairs || 0) > 0)) ? 'embedding' : 'akaze';
       const simNote = _regroupEl('regroupSimilarityNote');
-      if (simNote) simNote.textContent = _regroupSimilarityNote(opts.similarity_threshold);
+      if (simNote) simNote.textContent = _regroupSimilarityNote(opts.similarity_threshold, effSrc, opts.split_on_orientation);
+      _regroupUpdateScoredNote(_regroupPrepared, opts);
 
       if (!immediate && _regroupBusy) { _regroupSchedulePreview(); return; }
 
@@ -577,9 +645,14 @@
           r.scene_name = '';
         }
 
+        _regroupRememberControls(opts);
         markDirty(folderPath);
         closeRegroupDialog();
+        try { if (typeof saveCsv === 'function') await saveCsv(); } catch (e) { console.warn('[regroup] saveCsv', e); }
         renderScenes();
+        if (window.KestrelCullMode?.state?.active && window.KestrelCullMode.state.root === folderPath) {
+          window.KestrelCullMode.onRegrouped?.();
+        }
 
         const bits = [T.n(res.stats.proposed_scene_count, 'Regrouped into {n} scene', 'Regrouped into {n} scenes')];
         if (changed) bits.push(T.n(changed, '{n} photo moved', '{n} photos moved'));
@@ -592,10 +665,221 @@
       }
     }
 
+    /** Batch Regroup dialog: preview and apply scene grouping across all workspace folders. */
+    async function openBatchRegroupDialog(folderPaths, initialOpts = null) {
+      if (!hasPywebviewApi || !window.pywebview?.api?.regroup_folders_batch_preview) {
+        showToast(T('Batch regrouping requires desktop mode'), 4000);
+        return;
+      }
+      const paths = Array.isArray(folderPaths) ? folderPaths.filter(Boolean) : [];
+      if (!paths.length) {
+        showToast(T('No folders loaded in workspace'), 3500);
+        return;
+      }
+
+      document.getElementById('regroupBatchDlg')?.remove();
+      const defaults = initialOpts || _regroupSavedDefaults(1.0, 0.0);
+      const dlg = document.createElement('dialog');
+      dlg.id = 'regroupBatchDlg';
+      dlg.className = 'kdlg kdlg--lg kdlg--flex';
+      dlg.innerHTML = `
+        <div class="kdlg-body regroup-body">
+          <div class="regroup-titlebar">
+            <h3>${escapeHtml(T('Regroup All Folders'))}</h3>
+            <span class="regroup-folder muted">${escapeHtml(T.n(paths.length, '{n} workspace folder', '{n} workspace folders'))}</span>
+            <span class="regroup-summary" id="regroupBatchSummary">${escapeHtml(T('Scanning folders…'))}</span>
+          </div>
+          <div class="regroup-controls">
+            <div class="regroup-control" title="${escapeHtml(T('Photos taken this close together always share a scene.'))}">
+              <label for="rbGroupWithin">${escapeHtml(T('Group photos within (seconds)'))}</label>
+              <input id="rbGroupWithin" type="number" min="0" max="3600" step="0.5" value="${defaults.group_within_seconds}" />
+            </div>
+            <div class="regroup-control" title="${escapeHtml(T('Splits a long session by elapsed time. Off at 0.'))}">
+              <label for="rbSplitAfter">${escapeHtml(T('New scene after a pause of'))}</label>
+              <div class="regroup-slider-row">
+                <input id="rbSplitAfter" type="range" min="0" max="3600" step="15" value="${defaults.split_after_seconds}" />
+                <span class="regroup-val" id="rbSplitAfterVal">${escapeHtml(_regroupFormatDuration(defaults.split_after_seconds))}</span>
+              </div>
+            </div>
+            <div class="regroup-control">
+              <label for="rbSimilarity">${escapeHtml(T('How alike photos must look'))}</label>
+              <div class="regroup-slider-row">
+                <input id="rbSimilarity" type="range" min="0" max="1" step="0.01" value="${defaults.similarity_threshold}" />
+                <span class="regroup-val" id="rbSimilarityVal">${Number(defaults.similarity_threshold).toFixed(2)}</span>
+              </div>
+              <div class="regroup-hint muted" id="rbSimilarityNote"></div>
+            </div>
+            <div class="regroup-options-row">
+              <label class="regroup-opt-select">
+                <span>${escapeHtml(T('Visual similarity:'))}</span>
+                <select id="rbSimilaritySource">
+                  <option value="auto">${escapeHtml(T('Auto (SigLIP 2 visual / AKAZE)'))}</option>
+                  <option value="embedding">${escapeHtml(T('SigLIP 2 visual (all pairs)'))}</option>
+                  <option value="akaze">${escapeHtml(T('AKAZE (as analyzed)'))}</option>
+                </select>
+              </label>
+              <label class="regroup-filter">
+                <input type="checkbox" id="rbSplitOrientation" ${defaults.split_on_orientation ? 'checked' : ''} />
+                <span>${escapeHtml(T('Split when camera rotates'))}</span>
+              </label>
+            </div>
+          </div>
+          <div class="regroup-batch-list" id="rbFolderList"></div>
+        </div>
+        <div class="kdlg-footer">
+          <span class="regroup-footnote muted">${escapeHtml(T('Uses saved SigLIP 2 frame embeddings and timestamps — no re-analysis. Ratings, favorites, and accept/reject decisions are preserved.'))}</span>
+          <button type="button" class="btn" id="rbCancelBtn">${escapeHtml(T('Cancel'))}</button>
+          <button type="button" class="btn primary" id="rbApplyBtn" disabled>${escapeHtml(T('Apply to All Folders'))}</button>
+        </div>
+      `;
+      document.body.appendChild(dlg);
+      const $ = (sel) => dlg.querySelector(sel);
+      $('#rbSimilaritySource').value = defaults.similarity_source || 'auto';
+
+      let batchSeq = 0;
+      let batchTimer = null;
+      const closeBatch = () => {
+        clearTimeout(batchTimer);
+        try { if (dlg.open) dlg.close(); } catch (_) {}
+        dlg.remove();
+      };
+      dlg.addEventListener('close', () => { clearTimeout(batchTimer); dlg.remove(); });
+      $('#rbCancelBtn').addEventListener('click', closeBatch);
+
+      const readOpts = () => {
+        const gw = parseFloat($('#rbGroupWithin').value);
+        const sa = parseFloat($('#rbSplitAfter').value);
+        const sim = parseFloat($('#rbSimilarity').value);
+        return {
+          group_within_seconds: Number.isFinite(gw) ? Math.max(0, gw) : 1.0,
+          split_after_seconds: Number.isFinite(sa) ? Math.max(0, sa) : 0,
+          similarity_threshold: Number.isFinite(sim) ? Math.max(0, Math.min(1, sim)) : 0.5,
+          split_on_orientation: !!$('#rbSplitOrientation').checked,
+          similarity_source: $('#rbSimilaritySource').value || 'auto',
+        };
+      };
+
+      const renderList = (res) => {
+        const host = $('#rbFolderList');
+        host.replaceChildren();
+        const folders = (res.folders || []).slice().sort((a, b) => (b.changed - a.changed) || (b.current_scene_count - a.current_scene_count));
+        if (!folders.length) {
+          const empty = document.createElement('div');
+          empty.className = 'regroup-empty muted';
+          empty.textContent = T('No analyzed folders found.');
+          host.appendChild(empty);
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const f of folders) {
+          const row = document.createElement('div');
+          row.className = 'regroup-batch-row';
+          const nm = document.createElement('span');
+          nm.className = 'regroup-batch-name';
+          nm.textContent = f.folder_name;
+          nm.title = f.folder_path;
+          const cnt = document.createElement('span');
+          cnt.className = 'regroup-batch-counts muted';
+          cnt.textContent = `${f.image_count} photos · ${f.current_scene_count} → ${f.proposed_scene_count} scenes`;
+          const badge = document.createElement('span');
+          badge.className = `regroup-badge regroup-badge--${f.changed ? (f.proposed_scene_count <= f.current_scene_count ? 'merged' : 'split') : 'same'}`;
+          badge.textContent = f.changed ? (f.proposed_scene_count < f.current_scene_count ? T('Fewer scenes') : f.proposed_scene_count > f.current_scene_count ? T('More scenes') : T('Reordered')) : T('Unchanged');
+          row.append(nm, cnt, badge);
+          frag.appendChild(row);
+        }
+        host.appendChild(frag);
+      };
+
+      const refreshBatch = async () => {
+        const opts = readOpts();
+        $('#rbSplitAfterVal').textContent = _regroupFormatDuration(opts.split_after_seconds);
+        $('#rbSimilarityVal').textContent = opts.similarity_threshold.toFixed(2);
+        $('#rbSimilarityNote').textContent = _regroupSimilarityNote(
+          opts.similarity_threshold,
+          opts.similarity_source === 'akaze' ? 'akaze' : 'embedding',
+          opts.split_on_orientation
+        );
+        const seq = ++batchSeq;
+        $('#rbApplyBtn').disabled = true;
+        $('#regroupBatchSummary').textContent = T('Computing preview…');
+        try {
+          const res = await window.pywebview.api.regroup_folders_batch_preview(paths, opts);
+          if (seq !== batchSeq) return;
+          if (!res?.success) {
+            $('#regroupBatchSummary').textContent = T('Preview failed: {error}', { error: res?.error || 'unknown error' });
+            return;
+          }
+          $('#regroupBatchSummary').textContent =
+            `${res.folders_changed}/${res.folders_total} folders change · ${res.current_scenes} → ${res.proposed_scenes} scenes (${res.total_images} photos)`;
+          renderList(res);
+          $('#rbApplyBtn').disabled = !(res.folders_changed > 0);
+        } catch (e) {
+          console.error('[regroup-batch] preview failed', e);
+        }
+      };
+
+      const scheduleBatch = () => {
+        clearTimeout(batchTimer);
+        batchTimer = setTimeout(refreshBatch, 220);
+      };
+      for (const id of ['#rbGroupWithin', '#rbSplitAfter', '#rbSimilarity']) {
+        $(id).addEventListener('input', scheduleBatch);
+      }
+      for (const id of ['#rbSplitOrientation', '#rbSimilaritySource']) {
+        $(id).addEventListener('change', scheduleBatch);
+      }
+
+      $('#rbApplyBtn').addEventListener('click', async () => {
+        const opts = readOpts();
+        $('#rbApplyBtn').disabled = true;
+        $('#rbCancelBtn').disabled = true;
+        $('#regroupBatchSummary').textContent = T('Applying regrouping to folders…');
+        try {
+          if (typeof dirty !== 'undefined' && dirty && typeof saveCsv === 'function') {
+            await saveCsv();
+          }
+          const res = await window.pywebview.api.regroup_folders_batch_apply(paths, opts);
+          if (!res?.success) {
+            showToast(T('Batch regroup failed: {error}', { error: res?.error || 'unknown error' }), 5000);
+            $('#rbApplyBtn').disabled = false;
+            $('#rbCancelBtn').disabled = false;
+            return;
+          }
+          _regroupRememberControls(opts);
+          closeBatch();
+          if (typeof reloadCurrentFolders === 'function') {
+            await reloadCurrentFolders();
+          } else if (typeof debouncedAutoLoad === 'function') {
+            debouncedAutoLoad();
+          }
+          if (window.KestrelCullMode?.state?.active) {
+            await window.KestrelCullMode.reload?.();
+          }
+          showToast(
+            `Regrouped ${res.folders_updated} folders · ${res.current_scenes} → ${res.proposed_scenes} scenes (${res.photos_moved} photos moved)`,
+            6000
+          );
+        } catch (e) {
+          console.error('[regroup-batch] apply failed', e);
+          showToast(T('Batch regroup failed'), 4500);
+          $('#rbApplyBtn').disabled = false;
+          $('#rbCancelBtn').disabled = false;
+        }
+      });
+
+      dlg.showModal();
+      refreshBatch();
+    }
+    window.openBatchRegroupDialog = openBatchRegroupDialog;
+
     function _regroupWireControls() {
       for (const id of ['regroupGroupWithin', 'regroupSplitAfter', 'regroupSimilarity']) {
         const elm = _regroupEl(id);
         if (elm) elm.addEventListener('input', _regroupSchedulePreview);
+      }
+      for (const id of ['regroupSplitOrientation', 'regroupSimilaritySource']) {
+        const elm = _regroupEl(id);
+        if (elm) elm.addEventListener('change', _regroupSchedulePreview);
       }
       const changedOnly = _regroupEl('regroupChangedOnly');
       if (changedOnly) changedOnly.addEventListener('change', () => {
@@ -604,6 +888,13 @@
       });
       const applyBtn = _regroupEl('regroupApplyBtn');
       if (applyBtn) applyBtn.addEventListener('click', applyRegroup);
+      const applyAllBtn = _regroupEl('regroupApplyAllBtn');
+      if (applyAllBtn) applyAllBtn.addEventListener('click', () => {
+        const opts = _regroupControls();
+        const paths = typeof window.getAllWorkspaceFolderPaths === 'function' ? window.getAllWorkspaceFolderPaths() : [];
+        closeRegroupDialog();
+        openBatchRegroupDialog(paths, opts);
+      });
       const cancelBtn = _regroupEl('regroupCancelBtn');
       if (cancelBtn) cancelBtn.addEventListener('click', closeRegroupDialog);
       const dlg = _regroupEl('regroupDlg');

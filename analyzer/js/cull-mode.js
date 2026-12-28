@@ -28,6 +28,7 @@
     favoritesEmpty: T('Press F on any photo to add it here.'),
     favoritesCopy: T('Copy to a folder…'),
     startingPicks: T('Starting picks'),
+    regroupScenes: T('Regroup scenes'),
     history: T('Culling history'),
     finish: T('Finish…'),
     exit: T('Exit'),
@@ -589,6 +590,7 @@
       <div class="cm-prog"><span class="cm-prog-label"></span><div class="cm-track"><div class="cm-fill"></div></div></div>
       <span class="cm-tally"></span>
       <button type="button" class="k-btn--quiet" data-act="picks"></button>
+      <button type="button" class="k-btn--quiet" data-act="regroup"></button>
       <button type="button" class="k-btn--quiet" data-act="history"></button>
       <button type="button" class="k-btn--quiet" data-act="tour"></button>
       <button type="button" data-act="finish"></button>
@@ -636,6 +638,7 @@
     S.el = root;
     el('.cm-title').textContent = TEXT.title;
     el('[data-act="picks"]').innerHTML = `${escapeHtml(TEXT.startingPicks)} ▾`;
+    el('[data-act="regroup"]').textContent = TEXT.regroupScenes;
     el('[data-act="history"]').textContent = TEXT.history;
     el('[data-act="tour"]').textContent = TEXT.tour;
     el('[data-act="finish"]').textContent = TEXT.finish;
@@ -696,6 +699,8 @@
       + (c.nb ? ` · <span class="cm-warn" title="${escapeHtml(TEXT.noBird)}">${KestrelIcon('warning')} ${c.nb}</span>` : '');
     el('[data-act="finish"]').disabled = !!v;
     el('[data-act="picks"]').disabled = !!v;
+    const rgBtn = el('[data-act="regroup"]');
+    if (rgBtn) rgBtn.disabled = !!v;
   }
 
   function railMini(scene) {
@@ -1214,6 +1219,11 @@
       render();
     } else if (act === 'favcopy') KestrelFavoritesExport.open(S.root);
     else if (act === 'clip') KestrelCullStage.toggleClip(S);
+    else if (act === 'regroup') {
+      flushSaves().then(() => {
+        if (typeof openRegroupDialog === 'function') openRegroupDialog(S.root);
+      });
+    }
     else KestrelCullFlow.action(act, a);
   }
 
@@ -1438,8 +1448,21 @@
     try { await renderScenes(); } catch (e) { console.warn('[cull] grid refresh failed', e); }
   }
 
+  /** Called by scene-regroup.js after applying new scene boundaries to S.root. */
+  function onRegrouped() {
+    if (!S.active) return;
+    if (S.session) {
+      S.session.confirmed = [];
+      S.session.cuts = {};
+    }
+    S.notice = '';
+    rebuild();
+    go(orderedScenes()[0]);
+    queueSessionSave();
+  }
+
   window.KestrelCullMode = {
-    enter, exit, reload, render, rebuild, go, step, flushSaves, queueSave, queueSessionSave, pickBird,
+    enter, exit, reload, onRegrouped, render, rebuild, go, step, flushSaves, queueSave, queueSessionSave, pickBird,
     applyPicksAll, confirmAll, liveRows, shownRows, decisionOf, isNoBird, qualityOf, openScenes, orderedScenes, counts,
     renderSameDayBest,
     get state() { return S; },

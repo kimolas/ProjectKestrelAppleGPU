@@ -62,7 +62,7 @@ def prepare_akaze_features(img, max_dim=1600):
 
 
 def compute_image_similarity_akaze(img1, img2, max_dim=1600, features1=None, features2=None):
-    if img1 is None or img2 is None or img1.shape != img2.shape:
+    if img1 is None or img2 is None:
         return {
             "feature_similarity": -1,
             "feature_confidence": -1,

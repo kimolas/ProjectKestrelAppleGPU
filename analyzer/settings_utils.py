@@ -649,6 +649,17 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
     # scene boundaries come from AKAZE visual similarity alone, which chains
     # look-alike frames across arbitrarily long pauses). Ceiling is 24h.
     _set_float('scene_break_gap_seconds', default=0.0, min_value=0.0, max_value=86400.0, digits=4)
+    # Saved Regroup Scenes preferences (shared across library, Cull mode, and batch regroup).
+    _set_float('regroup_group_within_seconds', default=1.0, min_value=0.0, max_value=3600.0, digits=2)
+    _set_float('regroup_split_after_seconds', default=0.0, min_value=0.0, max_value=86400.0, digits=2)
+    _set_float('regroup_similarity_threshold', default=0.5, min_value=0.0, max_value=1.0, digits=3)
+    _set_bool('regroup_split_on_orientation', default=False)
+    if 'regroup_similarity_source' in data:
+        out['regroup_similarity_source'] = _coerce_enum(
+            data.get('regroup_similarity_source'),
+            frozenset({'auto', 'embedding', 'akaze'}),
+            default='auto',
+        )
     _set_float('mask_threshold', default=0.5, min_value=0.5, max_value=0.95, digits=4)
     _set_int('max_bird_crops', default=10, min_value=1, max_value=20)
     _set_int('parallel_prefetch', default=3, min_value=1, max_value=5)

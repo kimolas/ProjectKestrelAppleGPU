@@ -44,6 +44,65 @@
   background: var(--panel);
 }
 
+.regroup-options-row {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider, var(--border));
+}
+
+.regroup-opt-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+}
+
+.regroup-opt-select select {
+  padding: 2px 6px;
+  font-size: var(--fs-sm);
+}
+
+.regroup-batch-list {
+  flex: 1;
+  min-height: 180px;
+  max-height: 46vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.regroup-batch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: var(--fs-sm);
+  border-bottom: 1px solid var(--divider, var(--border));
+}
+
+.regroup-batch-row:last-child {
+  border-bottom: 0;
+}
+
+.regroup-batch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.regroup-batch-counts {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .regroup-control {
   display: flex;
   flex-direction: column;

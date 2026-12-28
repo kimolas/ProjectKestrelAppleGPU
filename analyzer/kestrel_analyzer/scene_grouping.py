@@ -33,6 +33,7 @@ UNSETTLED_KEY = "scenes_unsettled"
 class SceneRules(NamedTuple):
     same_scene_seconds: float
     break_after_seconds: float   # 0 = a pause alone never starts a new scene
+    split_on_orientation: bool = False  # landscape <-> portrait stays in same scene by default
 
 
 @dataclass
@@ -49,7 +50,11 @@ def compare(previous: Optional[Frame], current: Frame, rules: SceneRules) -> dic
     if previous is None:
         return {**_NOT_MEASURED, "similar": False}
     gap = compute_capture_time_gap(previous.path, current.path)
-    if "unknown" not in (previous.orientation, current.orientation) and previous.orientation != current.orientation:
+    if (
+        rules.split_on_orientation
+        and "unknown" not in (previous.orientation, current.orientation)
+        and previous.orientation != current.orientation
+    ):
         return {**_NOT_MEASURED, "similar": False}
     # A long pause is a break on its own. Otherwise frames that look alike chain on for as long as
     # the background stays the same: an hour at one pond becomes one scene of hundreds of photos.
@@ -57,7 +62,7 @@ def compare(previous: Optional[Frame], current: Frame, rules: SceneRules) -> dic
         return {**_NOT_MEASURED, "similar": False}
     if gap is not None and gap <= rules.same_scene_seconds:
         return {**_NOT_MEASURED, "similar": True}
-    if previous.image is not None and current.image is not None and previous.image.shape == current.image.shape:
+    if previous.image is not None and current.image is not None:
         previous.features = previous.features or prepare_akaze_features(previous.image)
         current.features = current.features or prepare_akaze_features(current.image)
     result = compute_image_similarity_akaze(previous.image, current.image,

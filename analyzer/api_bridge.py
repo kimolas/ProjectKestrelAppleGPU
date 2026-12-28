@@ -2067,14 +2067,17 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         filename, capture_time, orientation, feature_similarity,
         feature_confidence, color_similarity, color_confidence, scene_count.
 
-        Returns {'success', 'image_count', 'order', 'scored_pairs', 'unscored_pairs',
-                 'analyzed_group_within', 'analyzed_split_after', 'error'}.
-        The two ``analyzed_*`` values are the settings the folder was last
-        analyzed with, read from kestrel_metadata.json, so the dialog can open
-        on the settings that reproduce the current grouping.
+        Also loads precomputed SigLIP 2 full-frame cosine similarities from
+        ``.kestrel/embeddings/siglip2-b16-frame`` when available so visual
+        regrouping works cleanly even on folders without stored AKAZE scores.
         """
         try:
-            from kestrel_analyzer.regroup import count_scored_pairs, sort_items
+            from kestrel_analyzer.regroup import (
+                count_embedding_pairs,
+                count_scored_pairs,
+                load_frame_similarities,
+                sort_items,
+            )
 
             root_path, kestrel_dir, _, err = self._resolve_folder_root_and_kestrel(
                 folder_path,
@@ -2108,9 +2111,14 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                     'scene_count': it.get('scene_count', ''),
                 })
             cleaned = sort_items(cleaned)
+            emb_sims = load_frame_similarities(kestrel_dir, cleaned)
+            for c in cleaned:
+                if c['filename'] in emb_sims:
+                    c['embedding_similarity'] = emb_sims[c['filename']]
             self._regroup_cache = {'root': root_path, 'items': cleaned}
 
             scored, unscored = count_scored_pairs(cleaned)
+            emb_pairs = count_embedding_pairs(cleaned)
             analyzed = self._read_analyzed_scene_settings(kestrel_dir)
             return {
                 'success': True,
@@ -2120,6 +2128,8 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 'order': [c['filename'] for c in cleaned],
                 'scored_pairs': scored,
                 'unscored_pairs': unscored,
+                'embedding_pairs': emb_pairs,
+                'has_embeddings': emb_pairs > 0,
                 'analyzed_group_within': analyzed['group_within'],
                 'analyzed_split_after': analyzed['split_after'],
             }
@@ -2186,6 +2196,8 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 group_within_seconds=options.get('group_within_seconds', 1.0),
                 split_after_seconds=options.get('split_after_seconds', 0.0),
                 similarity_threshold=options.get('similarity_threshold', 0.5),
+                split_on_orientation=bool(options.get('split_on_orientation', False)),
+                similarity_source=str(options.get('similarity_source', 'auto') or 'auto'),
             )
             if not include_assignment:
                 plan.pop('assignment', None)
@@ -2200,6 +2212,130 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         """Drop the cached working set when the dialog closes."""
         self._regroup_cache = None
         return {'success': True, 'error': ''}
+
+    def regroup_folders_batch_preview(self, folder_paths: list, options: dict = None) -> dict:
+        """Preview scene regrouping across multiple analyzed folders on disk."""
+        try:
+            from kestrel_analyzer.regroup import preview_folder_regroup_on_disk
+
+            if not isinstance(folder_paths, list):
+                return {'success': False, 'error': 'folder_paths must be a list'}
+            opts = options if isinstance(options, dict) else {}
+            gw = opts.get('group_within_seconds', 1.0)
+            sa = opts.get('split_after_seconds', 0.0)
+            sim = opts.get('similarity_threshold', 0.5)
+            ori = bool(opts.get('split_on_orientation', False))
+            src = str(opts.get('similarity_source', 'auto') or 'auto')
+
+            per_folder = []
+            seen = set()
+            tot_images = tot_cur = tot_new = tot_moved = changed_folders = 0
+            for fp in folder_paths:
+                if not isinstance(fp, str) or not fp.strip():
+                    continue
+                root_path, kestrel_dir, _, err = self._resolve_folder_root_and_kestrel(
+                    fp, context='regroup_folders_batch_preview', require_root_exists=True,
+                )
+                if err:
+                    continue
+                nk = os.path.normcase(root_path)
+                if nk in seen:
+                    continue
+                seen.add(nk)
+                res = preview_folder_regroup_on_disk(
+                    kestrel_dir,
+                    group_within_seconds=gw,
+                    split_after_seconds=sa,
+                    similarity_threshold=sim,
+                    split_on_orientation=ori,
+                    similarity_source=src,
+                )
+                if res['image_count'] <= 0:
+                    continue
+                tot_images += res['image_count']
+                tot_cur += res['current_scene_count']
+                tot_new += res['proposed_scene_count']
+                tot_moved += res['photos_moved']
+                if res['changed']:
+                    changed_folders += 1
+                per_folder.append({
+                    'folder_path': root_path,
+                    'folder_name': os.path.basename(root_path) or root_path,
+                    **res,
+                })
+            return {
+                'success': True,
+                'error': '',
+                'folders_total': len(per_folder),
+                'folders_changed': changed_folders,
+                'total_images': tot_images,
+                'current_scenes': tot_cur,
+                'proposed_scenes': tot_new,
+                'photos_moved': tot_moved,
+                'folders': per_folder,
+            }
+        except Exception as e:
+            error(f'[API] regroup_folders_batch_preview error: {e}')
+            return {'success': False, 'error': str(e)}
+
+    def regroup_folders_batch_apply(self, folder_paths: list, options: dict = None) -> dict:
+        """Apply scene regrouping across multiple analyzed folders on disk."""
+        try:
+            from kestrel_analyzer.regroup import apply_folder_regroup_on_disk
+
+            if not isinstance(folder_paths, list):
+                return {'success': False, 'error': 'folder_paths must be a list'}
+            opts = options if isinstance(options, dict) else {}
+            gw = opts.get('group_within_seconds', 1.0)
+            sa = opts.get('split_after_seconds', 0.0)
+            sim = opts.get('similarity_threshold', 0.5)
+            ori = bool(opts.get('split_on_orientation', False))
+            src = str(opts.get('similarity_source', 'auto') or 'auto')
+
+            seen = set()
+            updated_paths = []
+            tot_cur = tot_new = tot_moved = tot_reset = 0
+            for fp in folder_paths:
+                if not isinstance(fp, str) or not fp.strip():
+                    continue
+                root_path, kestrel_dir, _, err = self._resolve_folder_root_and_kestrel(
+                    fp, context='regroup_folders_batch_apply', require_root_exists=True,
+                )
+                if err:
+                    continue
+                nk = os.path.normcase(root_path)
+                if nk in seen:
+                    continue
+                seen.add(nk)
+                res = apply_folder_regroup_on_disk(
+                    kestrel_dir,
+                    group_within_seconds=gw,
+                    split_after_seconds=sa,
+                    similarity_threshold=sim,
+                    split_on_orientation=ori,
+                    similarity_source=src,
+                )
+                if res['image_count'] <= 0:
+                    continue
+                tot_cur += res['current_scene_count']
+                tot_new += res['proposed_scene_count']
+                tot_moved += res['photos_moved']
+                tot_reset += res['scenes_reset']
+                if res['changed']:
+                    updated_paths.append(root_path)
+            return {
+                'success': True,
+                'error': '',
+                'folders_updated': len(updated_paths),
+                'updated_paths': updated_paths,
+                'current_scenes': tot_cur,
+                'proposed_scenes': tot_new,
+                'photos_moved': tot_moved,
+                'scenes_reset': tot_reset,
+            }
+        except Exception as e:
+            error(f'[API] regroup_folders_batch_apply error: {e}')
+            return {'success': False, 'error': str(e)}
 
     @classmethod
     def _merge_paired_jpegs_in_scenedata(cls, root_dir: str, scenedata: dict) -> dict:

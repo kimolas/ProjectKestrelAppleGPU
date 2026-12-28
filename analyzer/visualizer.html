@@ -153,6 +153,9 @@
           <div id="treeICloudSyncAllRow" class="tree-upgrade-all-row hidden">
             <button data-i18n data-i18n-attr="title" id="treeICloudSyncAll" type="button" class="tree-upgrade-all-btn" title="Sync all fully-analyzed folders in your workspace with macOS iCloud Photos (unfinished folders are automatically skipped)."><i class="k-icon k-icon--upload" aria-hidden="true"></i> Sync with iCloud Photos…</button>
           </div>
+          <div id="treeRegroupAllRow" class="tree-upgrade-all-row hidden">
+            <button data-i18n data-i18n-attr="title" id="treeRegroupAll" type="button" class="tree-upgrade-all-btn" title="Regroup scenes across all analyzed folders in your workspace using SigLIP 2 visual similarity and time thresholds (no re-analysis)."><i class="k-icon k-icon--stack" aria-hidden="true"></i> Regroup all folders…</button>
+          </div>
           <div id="folderTreeFooter" class="folder-tree-footer segmented-strip">
             <button data-i18n data-i18n-attr="title" id="treeClear" class="segmented-strip-item danger-item tree-clear-btn" title="Unload all folders and reset the tree" disabled>Clear</button>
             <button data-i18n-attr="title" id="treeCheckAll" class="segmented-strip-item tree-select-toggle" title="Check all loaded folders" disabled>
@@ -1051,7 +1054,7 @@
       <div class="regroup-controls">
         <div data-i18n-attr="title" class="regroup-control" title="Photos taken this close together always share a scene.">
           <label data-i18n for="regroupGroupWithin">Group photos within (seconds)</label>
-          <input id="regroupGroupWithin" type="number" min="0" max="60" step="0.5" value="1" />
+          <input id="regroupGroupWithin" type="number" min="0" max="3600" step="0.5" value="1" />
         </div>
         <div data-i18n-attr="title" class="regroup-control" title="Splits a long session by elapsed time. Off at 0.">
           <label data-i18n for="regroupSplitAfter">New scene after a pause of</label>
@@ -1067,6 +1070,19 @@
             <span class="regroup-val" id="regroupSimilarityVal">0.50</span>
           </div>
           <div class="regroup-hint muted" id="regroupSimilarityNote"></div>
+        </div>
+        <div class="regroup-options-row">
+          <label class="regroup-opt-select">
+            <span data-i18n>Visual similarity:</span>
+            <select id="regroupSimilaritySource">
+              <option value="auto" data-i18n>Auto (SigLIP 2 visual / AKAZE)</option>
+              <option value="embedding" data-i18n>SigLIP 2 visual (all pairs)</option>
+              <option value="akaze" data-i18n>AKAZE (as analyzed)</option>
+            </select>
+          </label>
+          <label class="regroup-filter" data-i18n-attr="title" title="When unchecked, rotating between landscape and portrait stays in the same scene.">
+            <input type="checkbox" id="regroupSplitOrientation" /> <span data-i18n>Split when camera rotates</span>
+          </label>
         </div>
       </div>
 
@@ -1095,6 +1111,7 @@
         names and verified tags follow their photos where that is unambiguous.
       </span>
       <button data-i18n type="button" class="btn" id="regroupCancelBtn">Cancel</button>
+      <button data-i18n type="button" class="btn hidden" id="regroupApplyAllBtn">Apply to all folders…</button>
       <button data-i18n type="button" class="btn primary" id="regroupApplyBtn" disabled>Apply Regrouping</button>
     </div>
   </dialog>

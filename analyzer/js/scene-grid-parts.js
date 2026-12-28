@@ -589,6 +589,19 @@
     return repairBtn;
   }
 
+  function buildRegroupButton(folderPath) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'action-btn folder-regroup-btn';
+    btn.innerHTML = `${KestrelIcon('stack')} ${escapeHtml(T('Regroup'))}`;
+    btn.title = T('Adjust scene grouping sensitivity and time thresholds without re-analyzing');
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (typeof openRegroupDialog === 'function') openRegroupDialog(folderPath);
+    });
+    return btn;
+  }
+
   function buildCullingButton(folderPath) {
     const cullingBtn = document.createElement('button');
     cullingBtn.className = 'action-btn culling-assistant-btn';
@@ -664,6 +677,7 @@
     appendPipelineControls(fd.folderPath, rightActions);
     rightActions.appendChild(buildFolderActionsMenu(fd.folderPath));
     rightActions.appendChild(buildRepairButton(fd.folderPath));
+    rightActions.appendChild(buildRegroupButton(fd.folderPath));
     rightActions.appendChild(buildCullingButton(fd.folderPath));
     rightActions.appendChild(buildPerchButton(fd.folderPath));
     hdr.appendChild(rightActions);
