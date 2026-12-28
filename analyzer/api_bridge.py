@@ -40,6 +40,7 @@ from stats_bridge import StatsBridgeMixin
 from folder_inspector import root_access_problem
 import perch_sync
 from favorites_bridge import FavoritesBridgeMixin
+from icloud_photos_bridge import ICloudPhotosBridgeMixin
 import diagnostics_bridge
 from diagnostics_bridge import DiagnosticsBridgeMixin
 from analysis_options import options_from_settings
@@ -500,7 +501,7 @@ _FOLDER_PICKER_PROMPTS = {
 }
 
 
-class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, EditorBridgeMixin, VideoBridgeMixin, StatsBridgeMixin, FavoritesBridgeMixin, DiagnosticsBridgeMixin):
+class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, EditorBridgeMixin, VideoBridgeMixin, StatsBridgeMixin, FavoritesBridgeMixin, ICloudPhotosBridgeMixin, DiagnosticsBridgeMixin):
     """JavaScript API exposed to webview for native file/folder operations."""
 
     # Extension → MIME type map used by read_image_file (avoids mimetypes.guess_type overhead)

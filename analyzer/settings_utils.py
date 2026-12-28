@@ -796,6 +796,29 @@ def _sanitize_settings_payload(data: dict, emit_log: bool = False) -> dict:
             if not math.isfinite(f_thr) or f_thr < 0.0 or f_thr > 1.0:
                 f_thr = 0.85
             out['same_day_best_threshold'] = round(f_thr, 2)
+    if 'icloud_sync_format_mode' in data:
+        out['icloud_sync_format_mode'] = _coerce_enum(
+            data.get('icloud_sync_format_mode'),
+            {'prefer_arw', 'raw_only', 'raw_and_jpeg'},
+            default='prefer_arw',
+        )
+    if 'icloud_sync_export_scope' in data:
+        out['icloud_sync_export_scope'] = _coerce_enum(
+            data.get('icloud_sync_export_scope'),
+            {'kept', 'accepted', 'favorites'},
+            default='kept',
+        )
+    _set_bool('icloud_sync_prune_rejects', default=True)
+    _set_bool('icloud_sync_two_way', default=True)
+    if 'icloud_sync_album_mode' in data:
+        out['icloud_sync_album_mode'] = _coerce_enum(
+            data.get('icloud_sync_album_mode'),
+            {'folder', 'none', 'custom'},
+            default='folder',
+        )
+    if 'icloud_sync_custom_album' in data:
+        raw_alb = data.get('icloud_sync_custom_album')
+        out['icloud_sync_custom_album'] = str(raw_alb).strip()[:120] if isinstance(raw_alb, str) else ''
     if 'keybindings' in data:
         out['keybindings'] = _sanitize_keybindings(data.get('keybindings'))
     if 'analyze_settings_view' in data:

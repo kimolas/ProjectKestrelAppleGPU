@@ -47,7 +47,7 @@ def test_find_mlpackage_accepts_precompiled_mlmodelc(tmp_path, monkeypatch):
     assert found == cm_dir / "sam_dec.mlmodelc"
 
 
-def test_siglip_opt_in_default_off_and_env_enable(tmp_path, monkeypatch):
+def test_siglip_default_on_and_env_disable(tmp_path, monkeypatch):
     cm_dir = tmp_path / "coreml"
     cm_dir.mkdir()
     (cm_dir / "siglip2.mlpackage").mkdir()
@@ -55,11 +55,12 @@ def test_siglip_opt_in_default_off_and_env_enable(tmp_path, monkeypatch):
     monkeypatch.setattr(coreml_backend, "is_available", lambda: True)
     monkeypatch.delenv("KESTREL_COREML_SIGLIP", raising=False)
 
-    assert coreml_backend.siglip_enabled() is False
-    assert coreml_backend.try_build_session(tmp_path / "siglip2_b16_image_int8.onnx", kind="siglip_image") is None
-
-    monkeypatch.setenv("KESTREL_COREML_SIGLIP", "1")
     assert coreml_backend.siglip_enabled() is True
+    assert coreml_backend.find_mlpackage(tmp_path / "siglip2_b16_image_wdq.onnx", kind="siglip_image") == cm_dir / "siglip2.mlpackage"
+
+    monkeypatch.setenv("KESTREL_COREML_SIGLIP", "0")
+    assert coreml_backend.siglip_enabled() is False
+    assert coreml_backend.try_build_session(tmp_path / "siglip2_b16_image_wdq.onnx", kind="siglip_image") is None
 
 
 def test_try_build_session_returns_none_when_unavailable_or_missing(tmp_path, monkeypatch):

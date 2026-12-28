@@ -36,7 +36,7 @@ Environment controls:
   - ``KESTREL_COREML_NATIVE=0``       disable native CoreML completely
   - ``KESTREL_COREML_DIR=/path``      override ``.mlpackage``/``.mlmodelc`` dir
   - ``KESTREL_COREML_CACHE_DIR=/dir`` override compiled ``.mlmodelc`` cache dir
-  - ``KESTREL_COREML_SIGLIP=1``       opt SigLIP 2 into CoreML FP16 (default CPU int8)
+  - ``KESTREL_COREML_SIGLIP=0``       keep SigLIP 2 on ONNX CPU (default CoreML ANE)
   - ``KESTREL_COREML_CU_<KIND>=...``  override ComputeUnit (``CPU_AND_NE``,
                                       ``CPU_AND_GPU``, ``ALL``, ``CPU_ONLY``)
 """
@@ -65,7 +65,7 @@ import numpy as np
 # - Stage B ("sam_enc", "sam_dec", "bird_species", "quality_v5") runs on the Metal GPU
 #   (CPU_AND_GPU) when mdv5a occupies ANE; when mdv1000-cedar (~8 ms ANE) is selected,
 #   ResilientOnnxSession overrides bird_species to CPU_AND_NE (30 ms vs 38 ms GPU).
-# - Optional SigLIP 2 ("siglip_image", opt-in via KESTREL_COREML_SIGLIP=1) uses ANE (4 ms).
+# - SigLIP 2 ("siglip_image", cos=0.99989 vs siglip2_b16_image_wdq.onnx) uses ANE (4 ms).
 PREFERRED_COMPUTE_UNIT: Dict[str, str] = {
     "detector": "CPU_AND_NE",
     "bird_species": "CPU_AND_GPU",
@@ -352,9 +352,10 @@ def is_enabled() -> bool:
 
 
 def siglip_enabled() -> bool:
-    """True only when the user explicitly opts SigLIP 2 into CoreML FP16."""
-    env = os.environ.get("KESTREL_COREML_SIGLIP", "0").strip().lower()
-    return env in {"1", "true", "yes", "on"}
+    """True by default on Apple Silicon (cos=0.99989 vs siglip2_b16_image_wdq.onnx);
+    set ``KESTREL_COREML_SIGLIP=0`` to force ONNX CPU."""
+    env = os.environ.get("KESTREL_COREML_SIGLIP", "1").strip().lower()
+    return env not in {"0", "false", "no", "off"}
 
 
 def is_available() -> bool:

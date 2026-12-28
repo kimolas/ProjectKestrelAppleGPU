@@ -41,6 +41,10 @@
           run: () => writeMetadataForFolder(folderPath) },
         { icon: 'heart', label: T('Copy favorites to a folder…'),
           run: () => KestrelFavoritesExport.open(folderPath) },
+        ...(typeof KestrelICloudPhotosSync !== 'undefined' && window.pywebview?.api?.preview_icloud_photos_sync ? [
+          { icon: 'upload', label: T('Sync with iCloud Photos…'),
+            run: () => KestrelICloudPhotosSync.open(folderPath, refreshCallback) },
+        ] : []),
         { icon: 'gear', label: T('Folder settings…'),
           run: () => openFolderSettingsDialog(folderPath) },
         ...(_isUpgradable(pipelineStatus) ? [

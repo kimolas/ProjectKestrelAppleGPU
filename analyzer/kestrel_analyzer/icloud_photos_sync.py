@@ -1,0 +1,1221 @@
+"""Configurable 2-way sync between a Project Kestrel folder and macOS iCloud Photos.
+
+Uses Apple's native PhotoKit (``Photos.framework``) via PyObjC on macOS so imports,
+favorites, album membership, and batched reject pruning go directly through the
+system Photos library and automatically sync over iCloud Photos.
+
+Key invariants
+--------------
+1. **Format filtering (default ``prefer_arw``)**:
+   - ``prefer_arw``: For metadata-matched RAW+JPEG pairs (via ``raw_jpeg_pair``),
+     sync ONLY the RAW file and skip the paired JPEG. Standalone JPEGs (with no
+     RAW partner) ARE still synced so no photo is ever silently dropped.
+   - ``raw_only``: Sync only RAW files; skip all JPEGs (even standalone).
+   - ``raw_and_jpeg``: Sync both RAW and JPEG files independently.
+2. **Paired reject pruning**:
+   - When ``prune_rejects`` is enabled, any photo rejected in Kestrel (either in
+     ``_KESTREL_Rejects/`` or marked ``culled == 'reject'``) is matched in Photos
+     by cached ``localIdentifier`` OR by original filename + capture timestamp
+     (±5 s) + dimensions — checking BOTH the rejected primary RAW and any paired
+     JPEG partner — and deleted in ONE batched ``PHAssetChangeRequest.deleteAssets_``
+     call (one macOS confirmation sheet; assets move safely to Recently Deleted).
+3. **Two-way sync (Photos ↔ Kestrel)**:
+   - Deletions: ONLY photos previously linked in ``.kestrel/icloud_sync.json`` whose
+     ``localIdentifier`` no longer exists in Photos are moved to ``_KESTREL_Rejects/``
+     (along with paired JPEGs/XMP sidecars via Kestrel's standard reject mover).
+     Un-synced new photos are never auto-rejected.
+   - Favorites: Kestrel favorites mark matching Photos assets favorite, and Photos
+     favorites sync back to Kestrel's ``kestrel_scenedata.json``.
+4. **Dry-run preview first**:
+   - ``plan_icloud_sync()`` performs zero mutations and produces a full diff of
+     imports, iCloud prunes, Kestrel rejects, and favorite updates for confirmation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
+
+from .atomic_io import write_json_atomic
+from .config import (
+    JPEG_EXTENSIONS,
+    KESTREL_DIR_NAME,
+    RAW_EXTENSIONS,
+    SCENEDATA_FILENAME,
+)
+from .database import load_database, load_scenedata
+from .raw_exif import get_capture_time
+from .raw_jpeg_pair import resolve_raw_jpeg_pairs
+
+SYNC_STATE_FILENAME = "icloud_sync.json"
+REJECTS_DIRNAME = "_KESTREL_Rejects"
+
+ALLOWED_FORMAT_MODES = ("prefer_arw", "raw_only", "raw_and_jpeg")
+ALLOWED_EXPORT_SCOPES = ("kept", "accepted", "favorites")
+ALLOWED_ALBUM_MODES = ("folder", "none", "custom")
+
+# Maximum capture-time delta (seconds) when matching a local file to an existing
+# Photos asset by original filename (prevents matching recycled camera filenames
+# from a different shoot/year).
+TIMESTAMP_MATCH_TOLERANCE_SEC = 5.0
+# Date window padding around folder capture times when scanning Photos library.
+DATE_WINDOW_PAD_SEC = 48 * 3600.0
+
+
+@dataclass(frozen=True)
+class SyncConfig:
+    format_mode: str = "prefer_arw"
+    export_scope: str = "kept"
+    prune_rejects: bool = True
+    two_way: bool = True
+    album_mode: str = "folder"
+    custom_album: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SyncConfig":
+        d = data if isinstance(data, dict) else {}
+        fmt = str(d.get("format_mode") or "prefer_arw").strip().lower()
+        if fmt not in ALLOWED_FORMAT_MODES:
+            fmt = "prefer_arw"
+        scope = str(d.get("export_scope") or "kept").strip().lower()
+        if scope not in ALLOWED_EXPORT_SCOPES:
+            scope = "kept"
+        album_mode = str(d.get("album_mode") or "folder").strip().lower()
+        if album_mode not in ALLOWED_ALBUM_MODES:
+            album_mode = "folder"
+        return cls(
+            format_mode=fmt,
+            export_scope=scope,
+            prune_rejects=bool(d.get("prune_rejects", True)),
+            two_way=bool(d.get("two_way", True)),
+            album_mode=album_mode,
+            custom_album=str(d.get("custom_album") or "").strip()[:120],
+        )
+
+    def resolve_album_name(self, folder_path: str) -> Optional[str]:
+        if self.album_mode == "none":
+            return None
+        if self.album_mode == "custom":
+            return self.custom_album or None
+        name = os.path.basename(os.path.normpath(folder_path))
+        return name or None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PhotoAsset:
+    """Normalized metadata snapshot of one asset in macOS Photos / iCloud Photos."""
+
+    local_id: str
+    original_filenames: Tuple[str, ...]
+    creation_timestamp: Optional[float] = None
+    pixel_width: int = 0
+    pixel_height: int = 0
+    is_favorite: bool = False
+
+
+class PhotosBackend(Protocol):
+    """Pluggable Photos library backend (PhotoKit in production, fake in unit tests)."""
+
+    def is_available(self) -> bool: ...
+
+    def auth_status(self) -> str: ...
+
+    def ensure_authorized(self) -> Tuple[bool, str]: ...
+
+    def fetch_assets(
+        self, date_range: Optional[Tuple[float, float]] = None
+    ) -> List[PhotoAsset]: ...
+
+    def fetch_assets_by_ids(self, local_ids: Sequence[str]) -> Dict[str, PhotoAsset]: ...
+
+    def import_files(
+        self,
+        file_paths: Sequence[str],
+        *,
+        favorite_paths: Set[str],
+        album_name: Optional[str] = None,
+    ) -> Dict[str, str]: ...
+
+    def set_favorites(self, local_ids: Sequence[str], favorite: bool = True) -> int: ...
+
+    def add_to_album(self, local_ids: Sequence[str], album_name: str) -> int: ...
+
+    def delete_assets(self, local_ids: Sequence[str]) -> int: ...
+
+
+# ---------------------------------------------------------------------------
+# macOS PhotoKit (Photos.framework) Backend via PyObjC
+# ---------------------------------------------------------------------------
+
+_PHOTOKIT_LOCK = threading.Lock()
+_PHOTOKIT_READY: Optional[bool] = None
+
+# PhotoKit enum constants
+_PH_ACCESS_LEVEL_READ_WRITE = 2
+_PH_AUTH_NOT_DETERMINED = 0
+_PH_AUTH_RESTRICTED = 1
+_PH_AUTH_DENIED = 2
+_PH_AUTH_AUTHORIZED = 3
+_PH_AUTH_LIMITED = 4
+_PH_MEDIA_TYPE_IMAGE = 1
+_PH_ASSET_RESOURCE_TYPE_PHOTO = 1
+_PH_COLLECTION_TYPE_ALBUM = 1
+_PH_COLLECTION_SUBTYPE_ALBUM_REGULAR = 2
+
+_AUTH_STATUS_NAMES = {
+    _PH_AUTH_NOT_DETERMINED: "not_determined",
+    _PH_AUTH_RESTRICTED: "restricted",
+    _PH_AUTH_DENIED: "denied",
+    _PH_AUTH_AUTHORIZED: "authorized",
+    _PH_AUTH_LIMITED: "limited",
+}
+
+
+def _load_photokit() -> bool:
+    """Dynamically load macOS Photos.framework and register block metadata once."""
+    global _PHOTOKIT_READY
+    if _PHOTOKIT_READY is not None:
+        return _PHOTOKIT_READY
+    with _PHOTOKIT_LOCK:
+        if _PHOTOKIT_READY is not None:
+            return _PHOTOKIT_READY
+        if sys.platform != "darwin":
+            _PHOTOKIT_READY = False
+            return False
+        try:
+            import objc
+            from Foundation import NSBundle
+
+            bundle = NSBundle.bundleWithPath_("/System/Library/Frameworks/Photos.framework")
+            if not bundle or not bundle.load():
+                _PHOTOKIT_READY = False
+                return False
+
+            # Register ObjC block signatures for the two PHPhotoLibrary methods we invoke.
+            objc.registerMetaDataForSelector(
+                b"PHPhotoLibrary",
+                b"performChangesAndWait:error:",
+                {
+                    "retval": {"type": b"Z"},
+                    "arguments": {
+                        2: {
+                            "callable": {
+                                "retval": {"type": b"v"},
+                                "arguments": {0: {"type": b"^v"}},
+                            }
+                        },
+                        3: {"type_modifier": b"o"},
+                    },
+                },
+            )
+            objc.registerMetaDataForSelector(
+                b"PHPhotoLibrary",
+                b"requestAuthorizationForAccessLevel:handler:",
+                {
+                    "arguments": {
+                        3: {
+                            "callable": {
+                                "retval": {"type": b"v"},
+                                "arguments": {
+                                    0: {"type": b"^v"},
+                                    1: {"type": b"q"},
+                                },
+                            }
+                        },
+                    },
+                },
+            )
+            # Sanity-check core classes exist.
+            for cls_name in (
+                "PHPhotoLibrary",
+                "PHAsset",
+                "PHAssetResource",
+                "PHAssetChangeRequest",
+                "PHAssetCreationRequest",
+                "PHAssetCollection",
+                "PHAssetCollectionChangeRequest",
+                "PHFetchOptions",
+            ):
+                objc.lookUpClass(cls_name)
+            _PHOTOKIT_READY = True
+        except Exception:
+            _PHOTOKIT_READY = False
+        return _PHOTOKIT_READY
+
+
+class PhotoKitBackend:
+    """Native macOS Photos.framework backend (iCloud Photos synced automatically by macOS)."""
+
+    def is_available(self) -> bool:
+        return _load_photokit()
+
+    def auth_status(self) -> str:
+        if not self.is_available():
+            return "unavailable"
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        code = int(PHPhotoLibrary.authorizationStatusForAccessLevel_(_PH_ACCESS_LEVEL_READ_WRITE))
+        return _AUTH_STATUS_NAMES.get(code, f"unknown_{code}")
+
+    def ensure_authorized(self) -> Tuple[bool, str]:
+        if not self.is_available():
+            return False, "macOS Photos.framework is not available on this platform."
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        status = int(PHPhotoLibrary.authorizationStatusForAccessLevel_(_PH_ACCESS_LEVEL_READ_WRITE))
+        if status in (_PH_AUTH_AUTHORIZED, _PH_AUTH_LIMITED):
+            return True, _AUTH_STATUS_NAMES[status]
+        if status == _PH_AUTH_NOT_DETERMINED:
+            done = threading.Event()
+            holder: List[int] = [status]
+
+            def _cb(new_status: int) -> None:
+                holder[0] = int(new_status)
+                done.set()
+
+            PHPhotoLibrary.requestAuthorizationForAccessLevel_handler_(
+                _PH_ACCESS_LEVEL_READ_WRITE, _cb
+            )
+            done.wait(timeout=60.0)
+            status = holder[0]
+            if status in (_PH_AUTH_AUTHORIZED, _PH_AUTH_LIMITED):
+                return True, _AUTH_STATUS_NAMES[status]
+        name = _AUTH_STATUS_NAMES.get(status, str(status))
+        return (
+            False,
+            f"Photos library permission is '{name}'. Enable access for Project Kestrel in "
+            "System Settings → Privacy & Security → Photos.",
+        )
+
+    @staticmethod
+    def _asset_to_dataclass(asset: Any) -> PhotoAsset:
+        import objc
+
+        PHAssetResource = objc.lookUpClass("PHAssetResource")
+        local_id = str(asset.localIdentifier())
+        cdate = asset.creationDate()
+        ts = float(cdate.timeIntervalSince1970()) if cdate is not None else None
+        pw = int(asset.pixelWidth() or 0)
+        ph = int(asset.pixelHeight() or 0)
+        fav = bool(asset.isFavorite())
+        names: List[str] = []
+        try:
+            resources = PHAssetResource.assetResourcesForAsset_(asset)
+            for res in resources or []:
+                fn = res.originalFilename()
+                if fn:
+                    s = str(fn)
+                    if s not in names:
+                        names.append(s)
+        except Exception:
+            pass
+        return PhotoAsset(
+            local_id=local_id,
+            original_filenames=tuple(names),
+            creation_timestamp=ts,
+            pixel_width=pw,
+            pixel_height=ph,
+            is_favorite=fav,
+        )
+
+    def fetch_assets(
+        self, date_range: Optional[Tuple[float, float]] = None
+    ) -> List[PhotoAsset]:
+        import objc
+        from Foundation import NSDate, NSPredicate
+
+        PHAsset = objc.lookUpClass("PHAsset")
+        PHFetchOptions = objc.lookUpClass("PHFetchOptions")
+
+        opts = PHFetchOptions.alloc().init()
+        if date_range is not None:
+            start_ts, end_ts = date_range
+            start_dt = NSDate.dateWithTimeIntervalSince1970_(float(start_ts))
+            end_dt = NSDate.dateWithTimeIntervalSince1970_(float(end_ts))
+            opts.setPredicate_(
+                NSPredicate.predicateWithFormat_(
+                    "mediaType == %d AND creationDate >= %@ AND creationDate <= %@",
+                    _PH_MEDIA_TYPE_IMAGE,
+                    start_dt,
+                    end_dt,
+                )
+            )
+        else:
+            opts.setPredicate_(
+                NSPredicate.predicateWithFormat_("mediaType == %d", _PH_MEDIA_TYPE_IMAGE)
+            )
+        fetch_res = PHAsset.fetchAssetsWithOptions_(opts)
+        out: List[PhotoAsset] = []
+        count = int(fetch_res.count()) if fetch_res is not None else 0
+        for i in range(count):
+            out.append(self._asset_to_dataclass(fetch_res.objectAtIndex_(i)))
+        return out
+
+    def fetch_assets_by_ids(self, local_ids: Sequence[str]) -> Dict[str, PhotoAsset]:
+        ids = [str(x) for x in local_ids if x]
+        if not ids:
+            return {}
+        import objc
+
+        PHAsset = objc.lookUpClass("PHAsset")
+        fetch_res = PHAsset.fetchAssetsWithLocalIdentifiers_options_(ids, None)
+        out: Dict[str, PhotoAsset] = {}
+        count = int(fetch_res.count()) if fetch_res is not None else 0
+        for i in range(count):
+            pa = self._asset_to_dataclass(fetch_res.objectAtIndex_(i))
+            out[pa.local_id] = pa
+        return out
+
+    def _find_album_obj(self, album_name: str) -> Any:
+        import objc
+        from Foundation import NSPredicate
+
+        PHAssetCollection = objc.lookUpClass("PHAssetCollection")
+        PHFetchOptions = objc.lookUpClass("PHFetchOptions")
+        opts = PHFetchOptions.alloc().init()
+        opts.setPredicate_(NSPredicate.predicateWithFormat_("title == %@", str(album_name)))
+        res = PHAssetCollection.fetchAssetCollectionsWithType_subtype_options_(
+            _PH_COLLECTION_TYPE_ALBUM,
+            _PH_COLLECTION_SUBTYPE_ALBUM_REGULAR,
+            opts,
+        )
+        if res is not None and int(res.count()) > 0:
+            return res.objectAtIndex_(0)
+        return None
+
+    def _ensure_album_obj(self, album_name: str) -> Any:
+        existing = self._find_album_obj(album_name)
+        if existing is not None:
+            return existing
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        PHAssetCollectionChangeRequest = objc.lookUpClass("PHAssetCollectionChangeRequest")
+        lib = PHPhotoLibrary.sharedPhotoLibrary()
+        created_id: List[str] = []
+
+        def _create_block() -> None:
+            req = PHAssetCollectionChangeRequest.creationRequestForAssetCollectionWithTitle_(
+                str(album_name)
+            )
+            ph = req.placeholderForCreatedAssetCollection()
+            if ph is not None:
+                created_id.append(str(ph.localIdentifier()))
+
+        ok, err = lib.performChangesAndWait_error_(_create_block, None)
+        if not ok:
+            raise RuntimeError(f"Failed to create Photos album '{album_name}': {err}")
+        return self._find_album_obj(album_name)
+
+    def import_files(
+        self,
+        file_paths: Sequence[str],
+        *,
+        favorite_paths: Set[str],
+        album_name: Optional[str] = None,
+    ) -> Dict[str, str]:
+        paths = [str(p) for p in file_paths if p and os.path.isfile(p)]
+        if not paths:
+            return {}
+        import objc
+        from Foundation import NSURL
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        PHAssetCreationRequest = objc.lookUpClass("PHAssetCreationRequest")
+        PHAssetResourceCreationOptions = objc.lookUpClass("PHAssetResourceCreationOptions")
+        PHAssetCollectionChangeRequest = objc.lookUpClass("PHAssetCollectionChangeRequest")
+
+        lib = PHPhotoLibrary.sharedPhotoLibrary()
+        album_obj = self._ensure_album_obj(album_name) if album_name else None
+        imported: Dict[str, str] = {}
+
+        # Import in moderate batches (25 files) so progress is resilient and memory stays bounded.
+        batch_size = 25
+        for start in range(0, len(paths), batch_size):
+            chunk = paths[start : start + batch_size]
+            chunk_ids: Dict[str, str] = {}
+
+            def _import_block() -> None:
+                placeholders = []
+                for fp in chunk:
+                    req = PHAssetCreationRequest.creationRequestForAsset()
+                    opts = PHAssetResourceCreationOptions.alloc().init()
+                    opts.setShouldMoveFile_(False)
+                    opts.setOriginalFilename_(os.path.basename(fp))
+                    url = NSURL.fileURLWithPath_(fp)
+                    req.addResourceWithType_fileURL_options_(
+                        _PH_ASSET_RESOURCE_TYPE_PHOTO, url, opts
+                    )
+                    if fp in favorite_paths:
+                        req.setFavorite_(True)
+                    ph = req.placeholderForCreatedAsset()
+                    if ph is not None:
+                        chunk_ids[fp] = str(ph.localIdentifier())
+                        placeholders.append(ph)
+                if album_obj is not None and placeholders:
+                    alb_req = PHAssetCollectionChangeRequest.changeRequestForAssetCollection_(
+                        album_obj
+                    )
+                    if alb_req is not None:
+                        alb_req.addAssets_(placeholders)
+
+            ok, err = lib.performChangesAndWait_error_(_import_block, None)
+            if not ok:
+                raise RuntimeError(f"Photos import failed: {err}")
+            imported.update(chunk_ids)
+        return imported
+
+    def set_favorites(self, local_ids: Sequence[str], favorite: bool = True) -> int:
+        ids = [str(x) for x in local_ids if x]
+        if not ids:
+            return 0
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        PHAsset = objc.lookUpClass("PHAsset")
+        PHAssetChangeRequest = objc.lookUpClass("PHAssetChangeRequest")
+
+        fetch_res = PHAsset.fetchAssetsWithLocalIdentifiers_options_(ids, None)
+        count = int(fetch_res.count()) if fetch_res is not None else 0
+        if count == 0:
+            return 0
+        lib = PHPhotoLibrary.sharedPhotoLibrary()
+
+        def _fav_block() -> None:
+            for i in range(count):
+                req = PHAssetChangeRequest.changeRequestForAsset_(fetch_res.objectAtIndex_(i))
+                req.setFavorite_(bool(favorite))
+
+        ok, err = lib.performChangesAndWait_error_(_fav_block, None)
+        if not ok:
+            raise RuntimeError(f"Failed to update favorites in Photos: {err}")
+        return count
+
+    def add_to_album(self, local_ids: Sequence[str], album_name: str) -> int:
+        ids = [str(x) for x in local_ids if x]
+        if not ids or not album_name:
+            return 0
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        PHAsset = objc.lookUpClass("PHAsset")
+        PHAssetCollectionChangeRequest = objc.lookUpClass("PHAssetCollectionChangeRequest")
+
+        album_obj = self._ensure_album_obj(album_name)
+        if album_obj is None:
+            return 0
+        fetch_res = PHAsset.fetchAssetsWithLocalIdentifiers_options_(ids, None)
+        count = int(fetch_res.count()) if fetch_res is not None else 0
+        if count == 0:
+            return 0
+        lib = PHPhotoLibrary.sharedPhotoLibrary()
+
+        def _alb_block() -> None:
+            alb_req = PHAssetCollectionChangeRequest.changeRequestForAssetCollection_(album_obj)
+            if alb_req is not None:
+                alb_req.addAssets_(fetch_res)
+
+        ok, err = lib.performChangesAndWait_error_(_alb_block, None)
+        if not ok:
+            raise RuntimeError(f"Failed to add assets to album '{album_name}': {err}")
+        return count
+
+    def delete_assets(self, local_ids: Sequence[str]) -> int:
+        ids = [str(x) for x in local_ids if x]
+        if not ids:
+            return 0
+        import objc
+
+        PHPhotoLibrary = objc.lookUpClass("PHPhotoLibrary")
+        PHAsset = objc.lookUpClass("PHAsset")
+        PHAssetChangeRequest = objc.lookUpClass("PHAssetChangeRequest")
+
+        fetch_res = PHAsset.fetchAssetsWithLocalIdentifiers_options_(ids, None)
+        count = int(fetch_res.count()) if fetch_res is not None else 0
+        if count == 0:
+            return 0
+        lib = PHPhotoLibrary.sharedPhotoLibrary()
+
+        # Single batched deleteAssets_ call -> macOS displays ONE confirmation prompt
+        # and moves the deleted assets safely into Recently Deleted.
+        def _del_block() -> None:
+            PHAssetChangeRequest.deleteAssets_(fetch_res)
+
+        ok, err = lib.performChangesAndWait_error_(_del_block, None)
+        if not ok:
+            raise RuntimeError(f"Failed to delete rejected assets from Photos: {err}")
+        return count
+
+
+# ---------------------------------------------------------------------------
+# Sync State Persistence (.kestrel/icloud_sync.json)
+# ---------------------------------------------------------------------------
+
+
+def sync_state_path(folder_path: str) -> str:
+    return os.path.join(folder_path, KESTREL_DIR_NAME, SYNC_STATE_FILENAME)
+
+
+def load_sync_state(folder_path: str) -> Dict[str, Any]:
+    path = sync_state_path(folder_path)
+    default: Dict[str, Any] = {
+        "version": 1,
+        "synced": {},  # filename -> {"local_id": str, "synced_utc": str, "paired_jpeg": str | None}
+        "pruned": {},  # filename -> {"local_id": str, "pruned_utc": str}
+        "rejected_from_photos": {},  # filename -> {"local_id": str, "rejected_utc": str}
+        "last_sync_utc": None,
+    }
+    if not os.path.isfile(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            return default
+        for k in ("synced", "pruned", "rejected_from_photos"):
+            if not isinstance(raw.get(k), dict):
+                raw[k] = {}
+        raw.setdefault("version", 1)
+        raw.setdefault("last_sync_utc", None)
+        return raw
+    except Exception:
+        return default
+
+
+def save_sync_state(folder_path: str, state: Dict[str, Any]) -> None:
+    kestrel_dir = os.path.join(folder_path, KESTREL_DIR_NAME)
+    os.makedirs(kestrel_dir, exist_ok=True)
+    write_json_atomic(sync_state_path(folder_path), state, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Local Folder Inspection + Metadata-Safe Matching
+# ---------------------------------------------------------------------------
+
+_RAW_EXT_SET = {ext.lower() for ext in RAW_EXTENSIONS}
+_JPEG_EXT_SET = {ext.lower() for ext in JPEG_EXTENSIONS}
+_IMAGE_EXT_SET = _RAW_EXT_SET | _JPEG_EXT_SET
+
+
+def is_raw_filename(name: str) -> bool:
+    return os.path.splitext(str(name))[1].lower() in _RAW_EXT_SET
+
+
+def is_jpeg_filename(name: str) -> bool:
+    return os.path.splitext(str(name))[1].lower() in _JPEG_EXT_SET
+
+
+def _list_image_files(directory: str) -> List[str]:
+    if not os.path.isdir(directory):
+        return []
+    out: List[str] = []
+    try:
+        for entry in os.scandir(directory):
+            if not entry.is_file():
+                continue
+            if entry.name.startswith("."):
+                continue
+            ext = os.path.splitext(entry.name)[1].lower()
+            if ext in _IMAGE_EXT_SET:
+                out.append(entry.name)
+    except OSError:
+        return []
+    out.sort()
+    return out
+
+
+def _parse_iso_timestamp(value: Any) -> Optional[float]:
+    if not value:
+        return None
+    txt = str(value).strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            # Capture times in Kestrel CSV are naive local camera clock; compare in local epoch.
+            return dt.timestamp()
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _file_capture_timestamp(file_path: str, db_ts: Optional[float] = None) -> Optional[float]:
+    if db_ts is not None:
+        return db_ts
+    try:
+        dt = get_capture_time(file_path)
+        if dt is not None:
+            return dt.timestamp()
+    except Exception:
+        pass
+    return None
+
+
+@dataclass
+class LocalPhotoInfo:
+    filename: str
+    file_path: str
+    in_rejects: bool
+    is_raw: bool
+    is_jpeg: bool
+    culled: str  # 'accept' | 'reject' | ''
+    favorite: bool
+    capture_ts: Optional[float]
+    paired_jpeg: Optional[str] = None
+    paired_raw: Optional[str] = None
+
+
+def _collect_folder_state(folder_path: str) -> Tuple[
+    List[LocalPhotoInfo],  # kept dir files
+    List[LocalPhotoInfo],  # reject dir files
+    Dict[str, str],        # kept paired jpeg -> raw
+    Dict[str, str],        # reject paired jpeg -> raw
+]:
+    """Inspect a Kestrel folder (kept files, _KESTREL_Rejects, DB, scenedata, pairs)."""
+    kestrel_dir = os.path.join(folder_path, KESTREL_DIR_NAME)
+    rejects_dir = os.path.join(folder_path, REJECTS_DIRNAME)
+
+    # Load DB + scenedata for culled / favorite / capture_time metadata.
+    culled_map: Dict[str, str] = {}
+    db_ts_map: Dict[str, float] = {}
+    fav_set: Set[str] = set()
+
+    if os.path.isdir(kestrel_dir):
+        try:
+            db, _ = load_database(kestrel_dir, "pipeline")
+            if db is not None and not db.empty and "filename" in db.columns:
+                has_culled = "culled" in db.columns
+                has_ct = "capture_time" in db.columns
+                for _, row in db.iterrows():
+                    fn = str(row["filename"] or "").strip()
+                    if not fn:
+                        continue
+                    if has_culled:
+                        c = str(row["culled"] or "").strip().lower()
+                        if c in ("accept", "reject"):
+                            culled_map[fn] = c
+                    if has_ct:
+                        ts = _parse_iso_timestamp(row["capture_time"])
+                        if ts is not None:
+                            db_ts_map[fn] = ts
+        except Exception:
+            pass
+
+        try:
+            sd = load_scenedata(kestrel_dir)
+            if isinstance(sd, dict):
+                imgs_sd = sd.get("images")
+                if isinstance(imgs_sd, dict):
+                    for fn, rec in imgs_sd.items():
+                        if not isinstance(rec, dict):
+                            continue
+                        if rec.get("favorite") or rec.get("best"):
+                            fav_set.add(str(fn))
+                        c = str(rec.get("culled") or "").strip().lower()
+                        if c in ("accept", "reject") and str(fn) not in culled_map:
+                            culled_map[str(fn)] = c
+                # Top-level favorites dict/list (used by KestrelFavorites)
+                top_favs = sd.get("favorites")
+                if isinstance(top_favs, dict):
+                    for fn, val in top_favs.items():
+                        if val:
+                            fav_set.add(str(fn))
+                elif isinstance(top_favs, list):
+                    for fn in top_favs:
+                        if fn:
+                            fav_set.add(str(fn))
+        except Exception:
+            pass
+
+    kept_names = _list_image_files(folder_path)
+    reject_names = _list_image_files(rejects_dir)
+
+    _, kept_jpeg_to_raw = resolve_raw_jpeg_pairs(kept_names, folder=folder_path)
+    kept_raw_to_jpeg = {raw: jpg for jpg, raw in kept_jpeg_to_raw.items()}
+
+    _, rej_jpeg_to_raw = resolve_raw_jpeg_pairs(reject_names, folder=rejects_dir)
+    rej_raw_to_jpeg = {raw: jpg for jpg, raw in rej_jpeg_to_raw.items()}
+
+    def _build_list(
+        names: List[str],
+        base_dir: str,
+        in_rejects: bool,
+        jpeg_to_raw: Dict[str, str],
+        raw_to_jpeg: Dict[str, str],
+    ) -> List[LocalPhotoInfo]:
+        items: List[LocalPhotoInfo] = []
+        for fn in names:
+            fp = os.path.join(base_dir, fn)
+            partner_raw = jpeg_to_raw.get(fn)
+            partner_jpg = raw_to_jpeg.get(fn)
+            # Inherit culled / favorite from partner so RAW+JPEG pairs stay consistent.
+            c = culled_map.get(fn) or (culled_map.get(partner_raw, "") if partner_raw else "")
+            if not c and partner_jpg:
+                c = culled_map.get(partner_jpg, "")
+            if in_rejects:
+                c = "reject"
+            fav = (
+                fn in fav_set
+                or (partner_raw is not None and partner_raw in fav_set)
+                or (partner_jpg is not None and partner_jpg in fav_set)
+            )
+            ts = _file_capture_timestamp(fp, db_ts_map.get(fn))
+            items.append(
+                LocalPhotoInfo(
+                    filename=fn,
+                    file_path=fp,
+                    in_rejects=in_rejects,
+                    is_raw=is_raw_filename(fn),
+                    is_jpeg=is_jpeg_filename(fn),
+                    culled=c,
+                    favorite=fav,
+                    capture_ts=ts,
+                    paired_jpeg=partner_jpg,
+                    paired_raw=partner_raw,
+                )
+            )
+        return items
+
+    kept_items = _build_list(kept_names, folder_path, False, kept_jpeg_to_raw, kept_raw_to_jpeg)
+    reject_items = _build_list(reject_names, rejects_dir, True, rej_jpeg_to_raw, rej_raw_to_jpeg)
+    return kept_items, reject_items, kept_jpeg_to_raw, rej_jpeg_to_raw
+
+
+def _index_assets_by_filename(assets: Iterable[PhotoAsset]) -> Dict[str, List[PhotoAsset]]:
+    idx: Dict[str, List[PhotoAsset]] = {}
+    for asset in assets:
+        for fn in asset.original_filenames:
+            key = fn.strip().lower()
+            if key:
+                idx.setdefault(key, []).append(asset)
+    return idx
+
+
+def _match_filename_in_photos(
+    filename: str,
+    capture_ts: Optional[float],
+    assets_by_name: Dict[str, List[PhotoAsset]],
+) -> Optional[PhotoAsset]:
+    """Find a Photos asset matching ``filename`` (case-insensitive) and capture time (±5s)."""
+    candidates = assets_by_name.get(filename.strip().lower())
+    if not candidates:
+        return None
+    if capture_ts is None:
+        # Without local capture time, only match if unambiguous (single candidate).
+        return candidates[0] if len(candidates) == 1 else None
+    best: Optional[PhotoAsset] = None
+    best_delta = TIMESTAMP_MATCH_TOLERANCE_SEC + 1.0
+    for cand in candidates:
+        if cand.creation_timestamp is None:
+            continue
+        delta = abs(cand.creation_timestamp - capture_ts)
+        if delta <= TIMESTAMP_MATCH_TOLERANCE_SEC and delta < best_delta:
+            best = cand
+            best_delta = delta
+    return best
+
+
+def _passes_format_filter(item: LocalPhotoInfo, config: SyncConfig) -> Tuple[bool, str]:
+    """Return (should_sync, skip_reason)."""
+    if config.format_mode == "raw_only":
+        if not item.is_raw:
+            return False, "format_raw_only"
+        return True, ""
+    if config.format_mode == "prefer_arw":
+        if item.is_jpeg and item.paired_raw is not None:
+            return False, "paired_jpeg_skipped"
+        return True, ""
+    # raw_and_jpeg
+    return True, ""
+
+
+def _passes_export_scope(item: LocalPhotoInfo, config: SyncConfig) -> bool:
+    if item.in_rejects or item.culled == "reject":
+        return False
+    if config.export_scope == "favorites":
+        return bool(item.favorite)
+    if config.export_scope == "accepted":
+        return item.culled == "accept"
+    # kept: all non-rejected photos (accepted + undecided)
+    return True
+
+
+@dataclass
+class SyncPlan:
+    folder_path: str
+    config: Dict[str, Any]
+    album_name: Optional[str]
+    to_import: List[Dict[str, Any]] = field(default_factory=list)
+    to_prune_from_icloud: List[Dict[str, Any]] = field(default_factory=list)
+    to_reject_in_kestrel: List[Dict[str, Any]] = field(default_factory=list)
+    favorites_to_icloud: List[Dict[str, Any]] = field(default_factory=list)
+    favorites_to_kestrel: List[Dict[str, Any]] = field(default_factory=list)
+    album_add_existing: List[Dict[str, Any]] = field(default_factory=list)
+    matched_to_record: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    already_in_sync: int = 0
+    skipped_paired_jpegs: int = 0
+    skipped_by_scope: int = 0
+    skipped_by_format: int = 0
+    total_local_kept: int = 0
+    total_local_rejects: int = 0
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(
+            self.to_import
+            or self.to_prune_from_icloud
+            or self.to_reject_in_kestrel
+            or self.favorites_to_icloud
+            or self.favorites_to_kestrel
+        )
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "folder_path": self.folder_path,
+            "config": self.config,
+            "album_name": self.album_name,
+            "has_changes": self.has_changes,
+            "counts": {
+                "to_import": len(self.to_import),
+                "to_prune_from_icloud": len(self.to_prune_from_icloud),
+                "to_reject_in_kestrel": len(self.to_reject_in_kestrel),
+                "favorites_to_icloud": len(self.favorites_to_icloud),
+                "favorites_to_kestrel": len(self.favorites_to_kestrel),
+                "already_in_sync": self.already_in_sync,
+                "skipped_paired_jpegs": self.skipped_paired_jpegs,
+                "skipped_by_scope": self.skipped_by_scope,
+                "skipped_by_format": self.skipped_by_format,
+                "total_local_kept": self.total_local_kept,
+                "total_local_rejects": self.total_local_rejects,
+            },
+            "to_import": self.to_import,
+            "to_prune_from_icloud": self.to_prune_from_icloud,
+            "to_reject_in_kestrel": self.to_reject_in_kestrel,
+            "favorites_to_icloud": self.favorites_to_icloud,
+            "favorites_to_kestrel": self.favorites_to_kestrel,
+        }
+
+
+def plan_icloud_sync(
+    folder_path: str,
+    config: SyncConfig,
+    backend: PhotosBackend,
+) -> SyncPlan:
+    """Compute a dry-run 2-way sync plan without mutating Photos or Kestrel."""
+    kept_items, reject_items, _, _ = _collect_folder_state(folder_path)
+    state = load_sync_state(folder_path)
+    synced_map: Dict[str, Dict[str, Any]] = state.get("synced", {})
+
+    # Determine date window across all local photos for fast Photos fetch.
+    timestamps = [
+        it.capture_ts for it in (*kept_items, *reject_items) if it.capture_ts is not None
+    ]
+    date_range: Optional[Tuple[float, float]] = None
+    if timestamps:
+        date_range = (
+            min(timestamps) - DATE_WINDOW_PAD_SEC,
+            max(timestamps) + DATE_WINDOW_PAD_SEC,
+        )
+
+    # Fetch exact status for every previously-synced local_id (immune to date edits).
+    tracked_ids = [
+        str(rec.get("local_id") or "")
+        for rec in synced_map.values()
+        if isinstance(rec, dict) and rec.get("local_id")
+    ]
+    by_id: Dict[str, PhotoAsset] = backend.fetch_assets_by_ids(tracked_ids) if tracked_ids else {}
+
+    # Fetch candidate assets in date window for filename + timestamp matching.
+    window_assets = backend.fetch_assets(date_range=date_range)
+    for asset in window_assets:
+        by_id.setdefault(asset.local_id, asset)
+    assets_by_name = _index_assets_by_filename(by_id.values())
+
+    album_name = config.resolve_album_name(folder_path)
+    plan = SyncPlan(
+        folder_path=folder_path,
+        config=config.to_dict(),
+        album_name=album_name,
+        total_local_kept=len(kept_items),
+        total_local_rejects=len(reject_items),
+    )
+
+    # Track local_ids already scheduled for deletion so we never double-delete.
+    prune_ids_seen: Set[str] = set()
+
+    # ------------------------------------------------------------------
+    # 1. Process kept-directory photos (Import / Match / 2-Way Delete / Favs)
+    # ------------------------------------------------------------------
+    kept_rejected_by_culled: List[LocalPhotoInfo] = []
+    for item in kept_items:
+        if item.culled == "reject":
+            kept_rejected_by_culled.append(item)
+            continue
+
+        fmt_ok, fmt_reason = _passes_format_filter(item, config)
+        if not fmt_ok:
+            if fmt_reason == "paired_jpeg_skipped":
+                plan.skipped_paired_jpegs += 1
+            else:
+                plan.skipped_by_format += 1
+            continue
+
+        if not _passes_export_scope(item, config):
+            plan.skipped_by_scope += 1
+            continue
+
+        prev_rec = synced_map.get(item.filename)
+        prev_id = str(prev_rec.get("local_id") or "") if isinstance(prev_rec, dict) else ""
+
+        # Check cached ID first.
+        matched_asset: Optional[PhotoAsset] = by_id.get(prev_id) if prev_id else None
+
+        # Two-way deletion check: if this file WAS previously synced to Photos under
+        # ``prev_id``, and that asset is NO LONGER in Photos (and no replacement with
+        # the same filename+timestamp exists), the user deleted it in iCloud Photos!
+        if prev_id and matched_asset is None:
+            re_matched = _match_filename_in_photos(item.filename, item.capture_ts, assets_by_name)
+            if re_matched is not None:
+                matched_asset = re_matched
+            elif config.two_way:
+                plan.to_reject_in_kestrel.append(
+                    {
+                        "filename": item.filename,
+                        "local_id": prev_id,
+                        "paired_jpeg": item.paired_jpeg,
+                        "reason": "deleted_in_icloud_photos",
+                    }
+                )
+                continue
+
+        # Not previously tracked -> check if already in Photos by filename + timestamp.
+        if matched_asset is None:
+            matched_asset = _match_filename_in_photos(item.filename, item.capture_ts, assets_by_name)
+
+        if matched_asset is not None:
+            plan.already_in_sync += 1
+            plan.matched_to_record[item.filename] = {
+                "local_id": matched_asset.local_id,
+                "paired_jpeg": item.paired_jpeg,
+            }
+            if album_name:
+                plan.album_add_existing.append(
+                    {"filename": item.filename, "local_id": matched_asset.local_id}
+                )
+            # Two-way favorite sync
+            if item.favorite and not matched_asset.is_favorite:
+                plan.favorites_to_icloud.append(
+                    {"filename": item.filename, "local_id": matched_asset.local_id}
+                )
+            elif config.two_way and matched_asset.is_favorite and not item.favorite:
+                plan.favorites_to_kestrel.append(
+                    {"filename": item.filename, "local_id": matched_asset.local_id}
+                )
+        else:
+            plan.to_import.append(
+                {
+                    "filename": item.filename,
+                    "file_path": item.file_path,
+                    "is_raw": item.is_raw,
+                    "favorite": item.favorite,
+                    "paired_jpeg": item.paired_jpeg,
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # 2. Process rejects (in _KESTREL_Rejects/ or culled=='reject') -> Prune
+    # ------------------------------------------------------------------
+    if config.prune_rejects:
+        all_rejects = list(reject_items) + kept_rejected_by_culled
+        for item in all_rejects:
+            # Check this file's cached local_id AND filename+timestamp match in Photos.
+            candidate_names = [item.filename]
+            if item.paired_jpeg and item.paired_jpeg not in candidate_names:
+                candidate_names.append(item.paired_jpeg)
+
+            for cand_name in candidate_names:
+                prev_rec = synced_map.get(cand_name)
+                prev_id = str(prev_rec.get("local_id") or "") if isinstance(prev_rec, dict) else ""
+                asset = by_id.get(prev_id) if prev_id else None
+                if asset is None:
+                    asset = _match_filename_in_photos(cand_name, item.capture_ts, assets_by_name)
+                if asset is not None and asset.local_id not in prune_ids_seen:
+                    prune_ids_seen.add(asset.local_id)
+                    plan.to_prune_from_icloud.append(
+                        {
+                            "filename": item.filename,
+                            "matched_filename": cand_name,
+                            "local_id": asset.local_id,
+                            "reason": (
+                                "paired_jpeg_of_rejected_raw"
+                                if cand_name != item.filename
+                                else "rejected_in_kestrel"
+                            ),
+                        }
+                    )
+
+    return plan
+
+
+def apply_icloud_sync(
+    folder_path: str,
+    config: SyncConfig,
+    backend: PhotosBackend,
+    *,
+    reject_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+    update_favorites_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Execute a 2-way iCloud Photos sync plan and persist updated sync state."""
+    plan = plan_icloud_sync(folder_path, config, backend)
+    state = load_sync_state(folder_path)
+    synced_map: Dict[str, Dict[str, Any]] = state.setdefault("synced", {})
+    pruned_map: Dict[str, Dict[str, Any]] = state.setdefault("pruned", {})
+    rej_from_photos: Dict[str, Dict[str, Any]] = state.setdefault("rejected_from_photos", {})
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    errors: List[str] = []
+    imported_files: List[str] = []
+    pruned_count = 0
+    rejected_in_kestrel: List[str] = []
+    favs_to_icloud_count = 0
+    favs_to_kestrel: List[str] = []
+
+    # Record existing filename/timestamp matches in sync state so future 2-way syncs
+    # know their exact localIdentifier even if nothing else changed!
+    for fn, meta in plan.matched_to_record.items():
+        synced_map[fn] = {
+            "local_id": meta["local_id"],
+            "paired_jpeg": meta.get("paired_jpeg"),
+            "synced_utc": synced_map.get(fn, {}).get("synced_utc") or now_iso,
+        }
+
+    # 1. Import new kept/accepted/favorite photos into Photos.
+    if plan.to_import:
+        try:
+            paths = [it["file_path"] for it in plan.to_import]
+            fav_paths = {it["file_path"] for it in plan.to_import if it.get("favorite")}
+            id_by_path = backend.import_files(
+                paths, favorite_paths=fav_paths, album_name=plan.album_name
+            )
+            for it in plan.to_import:
+                lid = id_by_path.get(it["file_path"])
+                if lid:
+                    imported_files.append(it["filename"])
+                    synced_map[it["filename"]] = {
+                        "local_id": lid,
+                        "paired_jpeg": it.get("paired_jpeg"),
+                        "synced_utc": now_iso,
+                    }
+                    pruned_map.pop(it["filename"], None)
+                    rej_from_photos.pop(it["filename"], None)
+        except Exception as exc:
+            errors.append(f"Import failed: {exc}")
+
+    # 2. Push Kestrel favorites -> Photos.
+    if plan.favorites_to_icloud:
+        try:
+            favs_to_icloud_count = backend.set_favorites(
+                [it["local_id"] for it in plan.favorites_to_icloud], favorite=True
+            )
+        except Exception as exc:
+            errors.append(f"Favorite sync to Photos failed: {exc}")
+
+    # 3. Ensure matched existing assets are also in the target album (if configured).
+    if plan.album_name and plan.album_add_existing:
+        try:
+            backend.add_to_album(
+                [it["local_id"] for it in plan.album_add_existing], plan.album_name
+            )
+        except Exception as exc:
+            errors.append(f"Album update failed: {exc}")
+
+    # 4. Prune Kestrel rejects (and paired JPEGs) from Photos in ONE batched delete call.
+    if plan.to_prune_from_icloud:
+        try:
+            del_ids = [it["local_id"] for it in plan.to_prune_from_icloud]
+            pruned_count = backend.delete_assets(del_ids)
+            if pruned_count > 0:
+                for it in plan.to_prune_from_icloud:
+                    fn = it["filename"]
+                    mfn = it["matched_filename"]
+                    synced_map.pop(fn, None)
+                    synced_map.pop(mfn, None)
+                    pruned_map[mfn] = {"local_id": it["local_id"], "pruned_utc": now_iso}
+        except Exception as exc:
+            errors.append(f"Prune from Photos failed: {exc}")
+
+    # 5. Two-way Photos -> Kestrel deletions (move deleted-in-Photos items to _KESTREL_Rejects/).
+    if plan.to_reject_in_kestrel:
+        names_to_reject = [it["filename"] for it in plan.to_reject_in_kestrel]
+        if reject_fn is not None:
+            try:
+                res = reject_fn(folder_path, names_to_reject)
+                moved = res.get("moved") if isinstance(res, dict) else None
+                moved_set = set(moved) if isinstance(moved, list) else set(names_to_reject)
+                for it in plan.to_reject_in_kestrel:
+                    fn = it["filename"]
+                    if fn in moved_set or (isinstance(res, dict) and res.get("success")):
+                        rejected_in_kestrel.append(fn)
+                        synced_map.pop(fn, None)
+                        rej_from_photos[fn] = {
+                            "local_id": it["local_id"],
+                            "rejected_utc": now_iso,
+                        }
+                if isinstance(res, dict) and not res.get("success") and not rejected_in_kestrel:
+                    errors.append(f"Kestrel reject failed: {res.get('error') or 'unknown error'}")
+            except Exception as exc:
+                errors.append(f"Kestrel reject failed: {exc}")
+        else:
+            errors.append("No Kestrel reject handler configured")
+
+    # 6. Two-way Photos -> Kestrel favorites.
+    if plan.favorites_to_kestrel:
+        fav_names = [it["filename"] for it in plan.favorites_to_kestrel]
+        if update_favorites_fn is not None:
+            try:
+                res = update_favorites_fn(folder_path, fav_names)
+                if isinstance(res, dict) and res.get("success"):
+                    favs_to_kestrel.extend(fav_names)
+                else:
+                    err_msg = res.get("error") if isinstance(res, dict) else "unknown error"
+                    errors.append(f"Kestrel favorite update failed: {err_msg}")
+            except Exception as exc:
+                errors.append(f"Kestrel favorite update failed: {exc}")
+
+    state["last_sync_utc"] = now_iso
+    try:
+        save_sync_state(folder_path, state)
+    except Exception as exc:
+        errors.append(f"Could not save sync state: {exc}")
+
+    kestrel_changed = bool(rejected_in_kestrel or favs_to_kestrel)
+    return {
+        "success": len(errors) == 0,
+        "errors": errors,
+        "error": "; ".join(errors) if errors else "",
+        "folder_path": folder_path,
+        "album_name": plan.album_name,
+        "imported": len(imported_files),
+        "imported_files": imported_files,
+        "pruned_from_icloud": pruned_count,
+        "rejected_in_kestrel": len(rejected_in_kestrel),
+        "rejected_files": rejected_in_kestrel,
+        "favorites_to_icloud": favs_to_icloud_count,
+        "favorites_to_kestrel": len(favs_to_kestrel),
+        "already_in_sync": plan.already_in_sync,
+        "skipped_paired_jpegs": plan.skipped_paired_jpegs,
+        "kestrel_changed": kestrel_changed,
+    }
