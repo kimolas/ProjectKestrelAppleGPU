@@ -402,7 +402,7 @@
         <button type="button" class="k-btn--quiet" data-do="close">${escapeHtml(TEXT.keepCulling)}</button>
         <button type="button" data-do="end">${escapeHtml(TEXT.finishCulling)}</button>
         <button type="button" data-do="next">${fill(TEXT.startPass, { n: ses.current + 1 })}</button>
-        <button type="button" class="primary" data-do="end_exit">${escapeHtml(TEXT.finishAndReturn)}</button>
+        <button type="button" class="primary" data-do="end_exit">${escapeHtml(TEXT.finishAndReturn)} <kbd>Enter</kbd></button>
       </div>`;
   }
 
@@ -410,6 +410,16 @@
     openDialog('md', finishHtml(), (act) => {
       if (act === 'close') closeDialog();
       else if (act === 'end' || act === 'next' || act === 'end_exit') endPass(act);
+    });
+    dlg.querySelector('[data-do="end_exit"]')?.focus();
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.repeat) { e.preventDefault(); return; }
+      if (e.target.closest('button')) return;
+      const btn = dlg?.querySelector('[data-do="end_exit"]');
+      if (!btn || btn.disabled) return;
+      e.preventDefault();
+      endPass('end_exit');
     });
   }
 
