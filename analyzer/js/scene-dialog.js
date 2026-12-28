@@ -630,6 +630,12 @@
       // Reflect this image's applied exposure compensation in the slider label.
       updateExpCompEvLabel();
 
+      // Prefetch and pre-decode the full-res RAW for instant click-and-hold zoom.
+      if (typeof scheduleSceneRawPrefetch === 'function') {
+        const nextRow = !isHover && idx + 1 < scene.images.length ? scene.images[idx + 1] : null;
+        scheduleSceneRawPrefetch(r, nextRow, isHover ? 160 : 80);
+      }
+
       // Load crop preview
       const cropBox = el('#previewCropBox');
       if (cropBox) {

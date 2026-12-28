@@ -128,7 +128,10 @@ from kestrel_analyzer.config import (
     RAW_EXTENSIONS as _RAW_EXTENSIONS,
 )
 from kestrel_analyzer.database import complete_scenedata, copy_file_atomic
-from kestrel_analyzer.atomic_io import move_unless_conflict as _move_unless_conflict
+from kestrel_analyzer.atomic_io import (
+    move_unless_conflict as _move_unless_conflict,
+    write_bytes_atomic,
+)
 import cull_session
 from kestrel_analyzer.pipeline_version import read_app_version, scan_summary
 from kestrel_analyzer.path_jail import UNJAILED_REASON, regular_file_in_root
@@ -8996,6 +8999,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         exp_correction: float = 0.0,
         exposure_mode: str = '',
         exposure_meter_scale: float = 1.0,
+        prefer_url: bool = False,
     ):
         """Process a RAW file and return full-resolution JPEG as base64.
         Results are cached in {root}/.kestrel/culling_TMP/ for fast subsequent loads.
@@ -9035,6 +9039,16 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             ext = os.path.splitext(filename)[1].lower()
 
             if ext not in _RAW_EXTENSION_SET:
+                if prefer_url and ext in ('.jpg', '.jpeg') and regular_file_in_root(full_path, root_path_real):
+                    try:
+                        import media_server
+                        return {
+                            'success': True,
+                            'url': media_server.register(full_path, 'image/jpeg'),
+                            'mime': 'image/jpeg',
+                        }
+                    except Exception:
+                        pass
                 return self.read_image_file(filename, root_path_real)
 
             # Clamp exposure correction to the same limits as the pipeline
@@ -9119,6 +9133,38 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 'cache_token': cache_token,
             }
 
+            def _build_preview_response(
+                serve_path: str,
+                raw_bytes: bytes | None,
+                meta: dict,
+                *,
+                is_embedded: bool = False,
+                fallback_reason: str | None = None,
+            ) -> dict:
+                if prefer_url and serve_path and os.path.isfile(serve_path):
+                    try:
+                        import media_server
+                        url = media_server.register(serve_path, 'image/jpeg')
+                        meta['served_via'] = 'media_url'
+                        resp = {'success': True, 'url': url, 'mime': 'image/jpeg', 'debug': meta}
+                        if is_embedded:
+                            resp['fallback'] = 'embedded_jpeg_preview'
+                            if fallback_reason:
+                                resp['fallback_reason'] = fallback_reason
+                        return resp
+                    except Exception:
+                        pass
+                if raw_bytes is None:
+                    with open(serve_path, 'rb') as _f:
+                        raw_bytes = _f.read()
+                b64 = base64.b64encode(raw_bytes).decode('ascii')
+                resp = {'success': True, 'data': b64, 'mime': 'image/jpeg', 'debug': meta}
+                if is_embedded:
+                    resp['fallback'] = 'embedded_jpeg_preview'
+                    if fallback_reason:
+                        resp['fallback_reason'] = fallback_reason
+                return resp
+
             hit_path = None
             hit_was_embedded = False
             if use_cache:
@@ -9133,12 +9179,10 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                     f'(exp={exp_correction:+.3f}, mode={render_mode}'
                     f'{", embedded fallback" if hit_was_embedded else ""})'
                 )
-                with open(hit_path, 'rb') as f:
-                    cache_bytes = f.read()
                 cache_stat = os.stat(hit_path)
                 debug_meta.update({
                     'cache_hit': True,
-                    'cache_file_bytes': int(len(cache_bytes)),
+                    'cache_file_bytes': int(cache_stat.st_size),
                     'cache_file_mtime_ns': int(cache_stat.st_mtime_ns),
                     'storage_preview_path': hit_path,
                 })
@@ -9146,13 +9190,28 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                     debug_meta['fallback'] = 'embedded_jpeg_preview'
                 if debug_logging_enabled:
                     debug(f'[raw-preview] debug: {json.dumps(debug_meta, sort_keys=True)}')
-                b64 = base64.b64encode(cache_bytes).decode('ascii')
-                response = {'success': True, 'data': b64, 'mime': 'image/jpeg', 'debug': debug_meta}
-                if hit_was_embedded:
-                    # Same flag the fresh-decode path sets, so scene-zoom.js
-                    # labels a cached fallback identically to a fresh one.
-                    response['fallback'] = 'embedded_jpeg_preview'
-                return response
+                return _build_preview_response(hit_path, None, debug_meta, is_embedded=hit_was_embedded)
+
+            # Fast path (~4 ms): when no EV exposure shift is requested and a
+            # metadata-paired full-resolution JPEG sits alongside this RAW,
+            # serve it directly instead of demosaicing the RAW.
+            if abs(exp_correction) <= 0.05:
+                paired_serve, paired_dims, paired_name = self._find_paired_full_res_jpeg(
+                    root_path_real, full_path, cache_dir, cache_path, use_cache
+                )
+                if paired_serve:
+                    pstat = os.stat(paired_serve)
+                    debug_meta.update({
+                        'cache_hit': False,
+                        'paired_jpeg_fast_path': paired_name,
+                        'storage_preview_path': paired_serve,
+                        'jpeg_bytes': int(pstat.st_size),
+                        'jpeg_kb': round(pstat.st_size / 1024.0, 2),
+                        'jpeg_dimensions': {'width': int(paired_dims[0]), 'height': int(paired_dims[1])},
+                    })
+                    if debug_logging_enabled:
+                        debug(f'[raw-preview] debug: {json.dumps(debug_meta, sort_keys=True)}')
+                    return _build_preview_response(paired_serve, None, debug_meta)
 
             import rawpy
             from PIL import Image
@@ -9167,6 +9226,8 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             embedded_fallback_reason = None
             embedded_jpeg_bytes = None
             embedded_jpeg_dims = None
+            demosaic_alg = getattr(getattr(rawpy, 'DemosaicAlgorithm', None), 'LINEAR', None)
+            post_extra = {'demosaic_algorithm': demosaic_alg} if demosaic_alg is not None else {}
             try:
                 with rawpy.imread(full_path) as raw:
                     try:
@@ -9189,33 +9250,22 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                             no_auto_bright=True,
                             exp_shift=linear_scale,
                             exp_preserve_highlights=_preserve_highlights_for_stops(exp_correction),
+                            **post_extra,
                         )
                     else:
                         if exp_correction != 0.0:
                             rgb = raw.postprocess(
                                 exp_shift=linear_scale,
                                 exp_preserve_highlights=_preserve_highlights_for_stops(exp_correction),
+                                **post_extra,
                             )
                         else:
-                            rgb = raw.postprocess()
+                            rgb = raw.postprocess(**post_extra)
             except rawpy.LibRawFileUnsupportedError as raw_err:
-                # LibRaw parsed the container but couldn't decompress the
-                # sensor data. Most common trigger: Nikon Z8 / Z9 High-
-                # Efficiency (HE / HE*) NEFs, which use intoPIX's
-                # proprietary TicoRAW codec that neither LibRaw nor rawpy
-                # can decode. The full-resolution embedded JPEG preview
-                # is still extractable and matches the sensor pixel
-                # count to within crop margins — good enough to serve as
-                # the RAW zoom instead of falling all the way back to
-                # the low-resolution thumbnail stub on the JS side.
-                # Exposure correction is not available on this path
-                # (the embedded JPEG is a fixed in-camera render).
                 embedded_jpeg_bytes, embedded_jpeg_dims = (
                     self._extract_full_res_embedded_jpeg(full_path)
                 )
                 if embedded_jpeg_bytes is None:
-                    # No embedded preview either — propagate the original
-                    # LibRaw error to the outer handler for logging.
                     raise
                 used_embedded_fallback = True
                 embedded_fallback_reason = str(raw_err)
@@ -9231,7 +9281,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             else:
                 img = Image.fromarray(rgb)
                 buf = BytesIO()
-                img.save(buf, format='JPEG', quality=90, subsampling=0, optimize=False, progressive=False)
+                img.save(buf, format='JPEG', quality=88, subsampling=2, optimize=False, progressive=False)
                 jpg_bytes = buf.getvalue()
                 img_width, img_height = img.width, img.height
 
@@ -9242,8 +9292,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             wrote_cache = False
             if use_cache:
                 os.makedirs(cache_dir, exist_ok=True)
-                with open(write_cache_path, 'wb') as f:
-                    f.write(jpg_bytes)
+                write_bytes_atomic(write_cache_path, jpg_bytes)
                 wrote_cache = True
 
             storage_preview_path = write_cache_path
@@ -9252,10 +9301,8 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 os.makedirs(cache_dir, exist_ok=True)
                 debug_name = f'{base}_{cache_token}_preview_debug.jpg'
                 storage_preview_path = os.path.join(cache_dir, debug_name)
-                with open(storage_preview_path, 'wb') as f:
-                    f.write(jpg_bytes)
+                write_bytes_atomic(storage_preview_path, jpg_bytes)
 
-            b64 = base64.b64encode(jpg_bytes).decode('ascii')
             debug_meta.update({
                 'cache_hit': False,
                 'cache_written': bool(wrote_cache),
@@ -9283,14 +9330,73 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 debug(f'[raw-preview] Done, {len(jpg_bytes)//1024}KB JPEG ({img_width}x{img_height}), cached as {write_cache_name}')
             else:
                 debug(f'[raw-preview] Done, {len(jpg_bytes)//1024}KB JPEG ({img_width}x{img_height}), cache disabled')
-            response = {'success': True, 'data': b64, 'mime': 'image/jpeg', 'debug': debug_meta}
-            if used_embedded_fallback:
-                response['fallback'] = 'embedded_jpeg_preview'
-                response['fallback_reason'] = embedded_fallback_reason
-            return response
+            return _build_preview_response(
+                storage_preview_path,
+                jpg_bytes,
+                debug_meta,
+                is_embedded=used_embedded_fallback,
+                fallback_reason=embedded_fallback_reason,
+            )
         except Exception as e:
             error(f'[API] read_raw_full error: {e} (filename={filename}, root_path={root_path_real if "root_path_real" in locals() else root_path})')
             return {'success': False, 'error': str(e)}
+
+    def _find_paired_full_res_jpeg(
+        self,
+        root_path_real: str,
+        raw_full_path: str,
+        cache_dir: str,
+        cache_path: str,
+        use_cache: bool,
+    ):
+        """Return ``(serve_path, (width, height), paired_name)`` if a metadata-paired
+        full-resolution JPEG sits beside ``raw_full_path``, else ``(None, None, None)``.
+
+        Skips small previews (``max(w, h) < 2400``) so zoom-in stays sharp.
+        Upright JPEGs are served directly in ~4 ms; rotated JPEGs are transposed
+        once into ``cache_path``.
+        """
+        try:
+            parent_dir = os.path.dirname(raw_full_path)
+            raw_base = os.path.basename(raw_full_path)
+            entries = os.listdir(parent_dir)
+            try:
+                from kestrel_analyzer.raw_jpeg_pair import find_paired_jpegs_for_raw
+            except ImportError:
+                from analyzer.kestrel_analyzer.raw_jpeg_pair import find_paired_jpegs_for_raw  # type: ignore[no-redef]
+            paired = find_paired_jpegs_for_raw(
+                parent_dir,
+                raw_base,
+                entries,
+                raw_extensions=_RAW_EXTENSIONS,
+                jpeg_extensions=('.jpg', '.jpeg'),
+            )
+            if not paired:
+                return None, None, None
+            from PIL import Image, ImageOps
+            from io import BytesIO
+            for p_name in paired:
+                p_path = os.path.join(parent_dir, p_name)
+                if not regular_file_in_root(p_path, root_path_real):
+                    continue
+                with Image.open(p_path) as im:
+                    w, h = int(im.width), int(im.height)
+                    if max(w, h) < 2400:
+                        continue
+                    orient = im.getexif().get(0x0112, 1)
+                    if orient in (None, 1):
+                        return p_path, (w, h), p_name
+                    oriented = ImageOps.exif_transpose(im)
+                    if oriented.mode != 'RGB':
+                        oriented = oriented.convert('RGB')
+                    buf = BytesIO()
+                    oriented.save(buf, format='JPEG', quality=88, subsampling=2, optimize=False, progressive=False)
+                    os.makedirs(cache_dir, exist_ok=True)
+                    write_bytes_atomic(cache_path, buf.getvalue())
+                    return cache_path, (int(oriented.width), int(oriented.height)), p_name
+        except Exception:
+            return None, None, None
+        return None, None, None
 
     def _extract_full_res_embedded_jpeg(self, full_path: str):
         """Reopen a RAW container and pull out the largest embedded JPEG

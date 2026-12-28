@@ -9,6 +9,102 @@
     // createObjectURL bytes for every zoomed image in the session.
     const sceneRawCache = new BlobUrlCache();
     const sceneRawLoading = new Set(); // (rootPath|filename) currently being fetched
+    // Bounded LRU of already-decoded full-res HTMLImageElements (key -> { img, url, embedded })
+    // so click-and-hold renders on frame 0 without waiting for WebKit to JPEG-decode on click.
+    const _SCENE_RAW_DECODED_MAX = 16;
+    const sceneRawDecodedCache = new Map();
+    const sceneRawPromises = new Map();
+    let _sceneRawPrefetchTimer = null;
+    let _sceneRawPrefetchToken = 0;
+
+    // Keep decoded-image and in-flight caches in sync whenever sceneRawCache.clear() runs.
+    const _origSceneRawCacheClear = sceneRawCache.clear.bind(sceneRawCache);
+    sceneRawCache.clear = function () {
+      _origSceneRawCacheClear();
+      sceneRawDecodedCache.clear();
+      sceneRawPromises.clear();
+      if (_sceneRawPrefetchTimer) {
+        clearTimeout(_sceneRawPrefetchTimer);
+        _sceneRawPrefetchTimer = null;
+      }
+      _sceneRawPrefetchToken += 1;
+    };
+
+    function _getDecodedRawEntryByKey(key) {
+      if (!sceneRawDecodedCache.has(key)) return null;
+      const entry = sceneRawDecodedCache.get(key);
+      if (!entry?.img || !entry.img.naturalWidth) {
+        sceneRawDecodedCache.delete(key);
+        return null;
+      }
+      // Refresh LRU recency.
+      sceneRawDecodedCache.delete(key);
+      sceneRawDecodedCache.set(key, entry);
+      return entry;
+    }
+
+    function getDecodedRawEntry(row) {
+      if (!row || row.__moved) return null;
+      return _getDecodedRawEntryByKey(getSceneRawCacheKey(row));
+    }
+
+    function _putDecodedRawEntry(key, entry) {
+      if (sceneRawDecodedCache.has(key)) sceneRawDecodedCache.delete(key);
+      sceneRawDecodedCache.set(key, entry);
+      while (sceneRawDecodedCache.size > _SCENE_RAW_DECODED_MAX) {
+        const oldest = sceneRawDecodedCache.keys().next().value;
+        sceneRawDecodedCache.delete(oldest);
+      }
+    }
+
+    function _decodeRawUrlIntoCache(key, url, embedded = false) {
+      const existing = _getDecodedRawEntryByKey(key);
+      if (existing && existing.url === url) return Promise.resolve(existing);
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.decoding = 'async';
+        const finish = () => {
+          if (img.naturalWidth > 0) {
+            const entry = { img, url, embedded: !!embedded };
+            _putDecodedRawEntry(key, entry);
+            resolve(entry);
+          } else {
+            resolve(null);
+          }
+        };
+        img.onload = () => {
+          if (typeof img.decode === 'function') {
+            img.decode().then(finish, finish);
+          } else {
+            finish();
+          }
+        };
+        img.onerror = () => resolve(null);
+        img.src = url;
+      });
+    }
+
+    function scheduleSceneRawPrefetch(row, nextRow = null, delayMs = 80) {
+      if (!hasPywebviewApi || !window.pywebview?.api?.read_raw_full) return;
+      if (_sceneRawPrefetchTimer) {
+        clearTimeout(_sceneRawPrefetchTimer);
+        _sceneRawPrefetchTimer = null;
+      }
+      if (!row || row.__moved) return;
+      const myToken = ++_sceneRawPrefetchToken;
+      _sceneRawPrefetchTimer = setTimeout(async () => {
+        _sceneRawPrefetchTimer = null;
+        if (myToken !== _sceneRawPrefetchToken) return;
+        await loadSceneRawAsync(row);
+        if (myToken !== _sceneRawPrefetchToken) return;
+        if (nextRow && !nextRow.__moved && nextRow !== row) {
+          const nextKey = getSceneRawCacheKey(nextRow);
+          if (!_getDecodedRawEntryByKey(nextKey) && !sceneRawPromises.has(nextKey)) {
+            await loadSceneRawAsync(nextRow);
+          }
+        }
+      }, Math.max(0, Number(delayMs) || 0));
+    }
 
     function getRowExposurePipelineMode(row) {
       const mode = String(row?.exposure_pipeline || '').trim().toLowerCase();
@@ -379,29 +475,42 @@
     }
 
     async function loadSceneRawAsync(row) {
+      if (!row || row.__moved || !hasPywebviewApi || !window.pywebview?.api?.read_raw_full) return null;
       const disabled = getSetting('raw_exposure_correction_disabled', false);
       const expCorrRequested = getRowRawPreviewRequestStops(row, disabled);
       const expCorrEffective = getRowRawPreviewEffectiveStops(row, disabled);
       const expMode = getRowExposurePipelineMode(row);
       const meterScale = getRowRawPreviewMeterScale(row, disabled);
       const key = getSceneRawCacheKey(row);
-      sceneRawLoading.add(key);
-      try {
-        const res = await window.pywebview.api.read_raw_full(
-          row.filename, row.__rootPath || '', expCorrRequested, expMode, meterScale
-        );
-        if (res && res.debug) {
-          console.info('[raw-debug][scene]', row.filename, res.debug);
-        }
-        if (res && res.success && res.data) {
-          // Re-check after await: a concurrent load (or a cache that was filled
-          // while we decoded) must reuse one blob: URL. BlobUrlCache.set does
-          // not revoke an overwritten value.
-          let url = sceneRawCache.has(key) ? sceneRawCache.get(key) : null;
+
+      const alreadyDecoded = _getDecodedRawEntryByKey(key);
+      if (alreadyDecoded) return alreadyDecoded;
+      if (sceneRawPromises.has(key)) return sceneRawPromises.get(key);
+
+      const work = (async () => {
+        sceneRawLoading.add(key);
+        try {
+          let url = sceneRawCache.get(key) || null;
+          let embedded = false;
           if (!url) {
-            url = _base64ToBlobUrl(res.data, res.mime || 'image/jpeg');
-            sceneRawCache.set(key, url);
+            const res = await window.pywebview.api.read_raw_full(
+              row.filename, row.__rootPath || '', expCorrRequested, expMode, meterScale, true
+            );
+            if (res && res.debug) {
+              console.info('[raw-debug][scene]', row.filename, res.debug);
+            }
+            if (!res || !res.success || (!res.url && !res.data)) return null;
+            embedded = res.fallback === 'embedded_jpeg_preview';
+            // Re-check after await: a concurrent load (or a cache that was filled
+            // while we decoded) must reuse one URL. BlobUrlCache.set does
+            // not revoke an overwritten value.
+            url = sceneRawCache.has(key) ? sceneRawCache.get(key) : null;
+            if (!url) {
+              url = res.url ? res.url : _base64ToBlobUrl(res.data, res.mime || 'image/jpeg');
+              sceneRawCache.set(key, url);
+            }
           }
+          const decoded = await _decodeRawUrlIntoCache(key, url, embedded);
           // Upgrade preview if this row is still the active zoom row
           if (sceneZoomActive && sceneZoomRow === row) {
             const box = el('#previewBox');
@@ -414,28 +523,28 @@
                   applySceneZoomTransform(curImg, sceneZoomThumbEl, zoomLastX, zoomLastY, sceneZoomScale);
                 }
               };
-              // When the Python side fell back to the embedded full-res
-              // JPEG preview (LibRaw can't decode HE/HE* Z8 NEFs), the
-              // exposure-correction EV is not applied — label it that
-              // way so the user isn't misled by an EV number that had
-              // no effect. Otherwise show the actual applied EV.
               if (box) {
-                box.dataset.rawLabel = (res && res.fallback === 'embedded_jpeg_preview')
+                box.dataset.rawLabel = embedded
                   ? T('RAW (embedded preview)')
                   : T('RAW ({expCorrEffective} EV)', { expCorrEffective: formatExposureEv(expCorrEffective) });
               }
               box.classList.add('raw-loaded');
               if (sceneZoomThumbEl) {
-                applySceneZoomTransform(curImg, sceneZoomThumbEl, zoomLastX, zoomLastY, sceneZoomScale);
+                applySceneZoomTransform(decoded?.img || curImg, sceneZoomThumbEl, zoomLastX, zoomLastY, sceneZoomScale);
               }
             }
           }
+          return decoded || { img: null, url, embedded };
+        } catch (e) {
+          console.warn('loadSceneRawAsync error:', e);
+          return null;
+        } finally {
+          sceneRawLoading.delete(key);
+          sceneRawPromises.delete(key);
         }
-      } catch (e) {
-        console.warn('loadSceneRawAsync error:', e);
-      } finally {
-        sceneRawLoading.delete(key);
-      }
+      })();
+      sceneRawPromises.set(key, work);
+      return work;
     }
 
     function startSceneZoomPreview(row, thumbEl, mouseEv) {
@@ -451,49 +560,48 @@
       zoomLastX = mouseEv.clientX;
       zoomLastY = mouseEv.clientY;
 
-      // Step 1: Immediately show the already-loaded thumbnail as a placeholder
-      const thumbImgEl = thumbEl.querySelector('img');
-      const thumbImgSrc = thumbImgEl?.src;
-      if (thumbImgSrc) {
+      // Step 0: Instant path — if this RAW is already pre-decoded in RAM,
+      // draw full-resolution on frame 0 with zero placeholder flash.
+      const decodedReady = _getDecodedRawEntryByKey(key);
+      if (decodedReady?.img) {
         _clearScenePreviewBox(previewBox);
-        const stub = document.createElement('img');
-        stub.src = thumbImgSrc;
-        stub.style.filter = thumbImgEl?.style?.filter || '';
-        stub.style.imageRendering = 'crisp-edges';
-        stub.onload = () => {
-          if (sceneZoomActive && sceneZoomRow === row && sceneZoomThumbEl === thumbEl) {
-            applySceneZoomTransform(stub, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
-          }
-        };
-        previewBox.appendChild(stub);
-        applySceneZoomTransform(stub, thumbEl, mouseEv.clientX, mouseEv.clientY, sceneZoomScale);
-      }
-
-      // Step 2: Async — upgrade to full export or cached RAW
-      (async () => {
-        if (!sceneZoomActive || sceneZoomRow !== row) return;
-        const cachedRaw = sceneRawCache.get(key);
-        if (cachedRaw) {
+        const imgEl = decodedReady.img;
+        imgEl.dataset.isRaw = '1';
+        imgEl.style.imageRendering = 'crisp-edges';
+        previewBox.appendChild(imgEl);
+        previewBox.dataset.rawLabel = decodedReady.embedded
+          ? T('RAW (embedded preview)')
+          : T('RAW ({expCorrEffective} EV)', { expCorrEffective: formatExposureEv(expCorr) });
+        previewBox.classList.add('raw-loaded');
+        applySceneZoomTransform(imgEl, thumbEl, mouseEv.clientX, mouseEv.clientY, sceneZoomScale);
+      } else {
+        // Step 1: Immediately show the already-loaded thumbnail as a placeholder
+        const thumbImgEl = thumbEl.querySelector('img');
+        const thumbImgSrc = thumbImgEl?.src;
+        if (thumbImgSrc) {
           _clearScenePreviewBox(previewBox);
-          const imgEl = document.createElement('img');
-          imgEl.src = cachedRaw;
-          imgEl.dataset.isRaw = '1';
-          imgEl.style.imageRendering = 'crisp-edges';
-          imgEl.onload = () => {
+          const stub = document.createElement('img');
+          stub.src = thumbImgSrc;
+          stub.style.filter = thumbImgEl?.style?.filter || '';
+          stub.style.imageRendering = 'crisp-edges';
+          stub.onload = () => {
             if (sceneZoomActive && sceneZoomRow === row && sceneZoomThumbEl === thumbEl) {
-              applySceneZoomTransform(imgEl, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
+              applySceneZoomTransform(stub, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
             }
           };
-          previewBox.appendChild(imgEl);
-          previewBox.classList.add('raw-loaded');
-          applySceneZoomTransform(imgEl, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
-        } else {
-          const url = await getBlobUrlForPath(row.export_path || row.crop_path, row.__rootPath);
+          previewBox.appendChild(stub);
+          applySceneZoomTransform(stub, thumbEl, mouseEv.clientX, mouseEv.clientY, sceneZoomScale);
+        }
+
+        // Step 2: Async — upgrade to full export or cached RAW
+        (async () => {
           if (!sceneZoomActive || sceneZoomRow !== row) return;
-          if (url && url !== thumbImgSrc) {
+          const cachedRaw = sceneRawCache.get(key);
+          if (cachedRaw) {
             _clearScenePreviewBox(previewBox);
             const imgEl = document.createElement('img');
-            imgEl.src = url;
+            imgEl.src = cachedRaw;
+            imgEl.dataset.isRaw = '1';
             imgEl.style.imageRendering = 'crisp-edges';
             imgEl.onload = () => {
               if (sceneZoomActive && sceneZoomRow === row && sceneZoomThumbEl === thumbEl) {
@@ -501,14 +609,31 @@
               }
             };
             previewBox.appendChild(imgEl);
+            previewBox.classList.add('raw-loaded');
             applySceneZoomTransform(imgEl, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
+          } else {
+            const url = await getBlobUrlForPath(row.export_path || row.crop_path, row.__rootPath);
+            if (!sceneZoomActive || sceneZoomRow !== row) return;
+            if (url && url !== thumbImgSrc) {
+              _clearScenePreviewBox(previewBox);
+              const imgEl = document.createElement('img');
+              imgEl.src = url;
+              imgEl.style.imageRendering = 'crisp-edges';
+              imgEl.onload = () => {
+                if (sceneZoomActive && sceneZoomRow === row && sceneZoomThumbEl === thumbEl) {
+                  applySceneZoomTransform(imgEl, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
+                }
+              };
+              previewBox.appendChild(imgEl);
+              applySceneZoomTransform(imgEl, thumbEl, zoomLastX, zoomLastY, sceneZoomScale);
+            }
           }
-        }
-      })();
+        })();
 
-      // Step 3: Kick off RAW load in background
-      if (!sceneRawCache.has(key) && !sceneRawLoading.has(key) && hasPywebviewApi) {
-        loadSceneRawAsync(row);
+        // Step 3: Kick off (or join in-flight) RAW load in background
+        if (!sceneRawCache.has(key) && hasPywebviewApi) {
+          loadSceneRawAsync(row);
+        }
       }
 
       // Show zoom slider

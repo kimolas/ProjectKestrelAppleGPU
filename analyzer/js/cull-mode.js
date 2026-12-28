@@ -1151,7 +1151,10 @@
     renderKeys();
     renderSameDayBest();
     KestrelSpeciesRow.select(speciesHost(), selSpecies());
-    KestrelCullStage.show(S, r);
+    const list = currentList();
+    const curIdx = r ? list.indexOf(r) : -1;
+    const nextRow = curIdx >= 0 && curIdx + 1 < list.length ? list[curIdx + 1] : null;
+    KestrelCullStage.show(S, r, nextRow);
   }
 
   function keepVisible(card) {

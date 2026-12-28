@@ -125,7 +125,7 @@
     if (rz) rz.value = String(S.rawZoom);
   }
 
-  async function show(S, r) {
+  async function show(S, r, nextRow = null) {
     if (!S.el) return;
     const my = ++token;
     const full = box(S, 'full');
@@ -134,6 +134,12 @@
     if (!r) { clearBox(full); clearBox(crop); setClipReadout(S, NaN); return; }
     if (zoom && zoom.row !== r) endZoom(S);
     if (zoom) return;
+
+    // Background prefetch & pre-decode the full-res RAW for the active photo
+    // (and 1 photo ahead) so click-and-hold zoom renders on frame 0.
+    if (typeof scheduleSceneRawPrefetch === 'function') {
+      scheduleSceneRawPrefetch(r, nextRow, 80);
+    }
 
     const [eurl, curl] = await Promise.all([
       getBlobUrlForPath(r.export_path || r.crop_path, r.__rootPath),
@@ -217,19 +223,25 @@
   }
 
   async function loadRaw(S, r) {
+    if (typeof loadSceneRawAsync === 'function') {
+      return await loadSceneRawAsync(r);
+    }
     const key = getSceneRawCacheKey(r);
-    if (sceneRawCache.has(key)) return { url: sceneRawCache.get(key) };
+    if (sceneRawCache.has(key)) return { url: sceneRawCache.get(key), img: null, embedded: false };
     if (sceneRawLoading.has(key) || !hasPywebviewApi) return null;
     sceneRawLoading.add(key);
     try {
       const disabled = getSetting('raw_exposure_correction_disabled', false);
       const res = await window.pywebview.api.read_raw_full(
         r.filename, r.__rootPath || '', getRowRawPreviewRequestStops(r, disabled),
-        getRowExposurePipelineMode(r), getRowRawPreviewMeterScale(r, disabled));
-      if (!res?.success || !res.data) return null;
+        getRowExposurePipelineMode(r), getRowRawPreviewMeterScale(r, disabled), true);
+      if (!res?.success || (!res.url && !res.data)) return null;
       let url = sceneRawCache.has(key) ? sceneRawCache.get(key) : null;
-      if (!url) { url = _base64ToBlobUrl(res.data, res.mime || 'image/jpeg'); sceneRawCache.set(key, url); }
-      return { url, embedded: res.fallback === 'embedded_jpeg_preview' };
+      if (!url) {
+        url = res.url ? res.url : _base64ToBlobUrl(res.data, res.mime || 'image/jpeg');
+        sceneRawCache.set(key, url);
+      }
+      return { url, img: null, embedded: res.fallback === 'embedded_jpeg_preview' };
     } catch (e) {
       console.warn('[cull] RAW load failed', e);
       return null;
@@ -242,13 +254,31 @@
     const b = box(S, 'full');
     const shown = b?.querySelector('img');
     if (!shown || r.__moved) return;
-    zoom = { row: r, img: shown, x: ev.clientX, y: ev.clientY, x0: ev.clientX, y0: ev.clientY, t0: performance.now(), isRaw: false };
-    b.classList.add('is-zoom');
     const disabled = getSetting('raw_exposure_correction_disabled', false);
-    b.dataset.rawLabel = fill(TEXT.rawLabel, { ev: formatExposureEv(getRowRawPreviewEffectiveStops(r, disabled)) });
+    const decoded = typeof getDecodedRawEntry === 'function' ? getDecodedRawEntry(r) : null;
+    zoom = {
+      row: r,
+      img: decoded?.img || shown,
+      x: ev.clientX, y: ev.clientY, x0: ev.clientX, y0: ev.clientY,
+      t0: performance.now(),
+      isRaw: !!decoded?.img,
+    };
+    b.classList.add('is-zoom');
+    b.dataset.rawLabel = (decoded?.img && decoded.embedded)
+      ? TEXT.rawEmbedded
+      : fill(TEXT.rawLabel, { ev: formatExposureEv(getRowRawPreviewEffectiveStops(r, disabled)) });
     drawZoom(S);
+    if (decoded?.img) return;
     loadRaw(S, r).then((res) => {
       if (!res || !zoom || zoom.row !== r) return;
+      if (res.img && res.img.naturalWidth) {
+        zoom.img = res.img;
+        zoom.isRaw = true;
+        if (res.embedded) b.dataset.rawLabel = TEXT.rawEmbedded;
+        drawZoom(S);
+        return;
+      }
+      if (!res.url) return;
       const raw = new Image();
       raw.onload = () => {
         if (!zoom || zoom.row !== r) return;
