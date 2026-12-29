@@ -103,9 +103,9 @@ body.cull-mode-on { overflow: hidden; }
 .cm-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 0 var(--space-4); }
 .cm-viewbar { display: flex; align-items: center; gap: var(--space-3); margin-top: var(--space-2); padding: 8px 12px; border-radius: var(--radius-md); background: var(--card); color: var(--text-2); font-size: var(--fs-md); }
 .cm-viewbar button { margin-left: auto; }
-.cm-head { flex: none; display: flex; align-items: center; gap: 10px; height: 46px; }
+.cm-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; row-gap: 4px; min-height: 46px; padding: 5px 0; }
 .cm-h { font-size: var(--fs-xl); font-weight: 600; }
-.cm-s { color: var(--muted); font-size: var(--fs-md); }
+.cm-s { color: var(--muted); font-size: var(--fs-md); white-space: nowrap; }
 .cm-head [data-act="favcopy"] { margin-left: auto; }
 .cm-stage { flex: 1 0 180px; min-height: 0; display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; }
 .cm-pv { position: relative; overflow: hidden; min-height: 0; border: 1px solid var(--card-border); border-radius: var(--radius-md); background: var(--bg); }

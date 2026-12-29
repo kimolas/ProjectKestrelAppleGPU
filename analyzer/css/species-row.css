@@ -62,7 +62,7 @@
 .sp-pick-remove:hover { text-decoration: underline; }
 
 /* Cull mode header and rail */
-.cm-head .sp-row { margin-left: 6px; overflow-x: auto; scrollbar-width: none; }
+.cm-head .sp-row { margin-left: 0; flex: 0 0 auto; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .cm-rail .sp-dot { display: inline-block; margin-right: 6px; vertical-align: middle; }
 
 /* Share dialog cards: a name Kestrel suggested and nobody confirmed. */

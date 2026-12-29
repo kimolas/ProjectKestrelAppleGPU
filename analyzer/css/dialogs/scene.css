@@ -9,8 +9,10 @@
 /* ── TOP BAR ── */
 .scene-topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  column-gap: 10px;
+  row-gap: 6px;
   padding: 8px 14px;
   background: var(--panel);
   border-bottom: 1px solid var(--divider);
@@ -68,7 +70,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1 1 auto;
+  flex: 1 1 200px;
   min-width: 0;
   overflow-x: auto;
   flex-wrap: nowrap;
@@ -140,6 +142,7 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 /* Secondary header actions: no border until hovered. */
 .scene-topbar-icon-btn {
