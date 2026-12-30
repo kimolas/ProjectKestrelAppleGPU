@@ -38,6 +38,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -652,16 +653,76 @@ def _parse_iso_timestamp(value: Any) -> Optional[float]:
         return None
 
 
+# Thread-safe process-wide cache for file capture timestamps keyed by
+# (real_path, size, mtime_ns) so re-previewing or applying after preview
+# never re-parses EXIF headers across thousands of files.
+_EXIF_TS_CACHE_LOCK = threading.Lock()
+_EXIF_TS_CACHE: Dict[Tuple[str, int, int], Optional[float]] = {}
+_EXIF_TS_CACHE_MAX = 100_000
+
+
 def _file_capture_timestamp(file_path: str, db_ts: Optional[float] = None) -> Optional[float]:
     if db_ts is not None:
         return db_ts
+    cache_key: Optional[Tuple[str, int, int]] = None
+    try:
+        st = os.stat(file_path)
+        cache_key = (file_path, int(st.st_size), int(st.st_mtime_ns))
+        with _EXIF_TS_CACHE_LOCK:
+            if cache_key in _EXIF_TS_CACHE:
+                return _EXIF_TS_CACHE[cache_key]
+    except OSError:
+        return None
+    ts: Optional[float] = None
     try:
         dt = get_capture_time(file_path)
         if dt is not None:
-            return dt.timestamp()
+            ts = dt.timestamp()
     except Exception:
-        pass
-    return None
+        ts = None
+    if cache_key is not None:
+        with _EXIF_TS_CACHE_LOCK:
+            if len(_EXIF_TS_CACHE) >= _EXIF_TS_CACHE_MAX:
+                _EXIF_TS_CACHE.clear()
+            _EXIF_TS_CACHE[cache_key] = ts
+    return ts
+
+
+def _resolve_timestamps_parallel(
+    file_paths: Sequence[Tuple[str, Optional[float]]],
+    max_workers: Optional[int] = None,
+    executor: Optional[ThreadPoolExecutor] = None,
+) -> List[Optional[float]]:
+    """Resolve capture timestamps for many files, using a thread pool when uncached."""
+    n = len(file_paths)
+    if n == 0:
+        return []
+    out: List[Optional[float]] = [None] * n
+    pending: List[Tuple[int, str]] = []
+    for i, (fp, db_ts) in enumerate(file_paths):
+        if db_ts is not None:
+            out[i] = db_ts
+        else:
+            pending.append((i, fp))
+    if not pending:
+        return out
+    if executor is not None:
+        futs = [executor.submit(_file_capture_timestamp, fp, None) for _, fp in pending]
+        for (i, _), fut in zip(pending, futs):
+            out[i] = fut.result()
+        return out
+    workers = max_workers or min(12, max(4, (os.cpu_count() or 4)))
+    if len(pending) < 16 or workers <= 1:
+        for i, fp in pending:
+            out[i] = _file_capture_timestamp(fp, None)
+        return out
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for i, ts in zip(
+            (idx for idx, _ in pending),
+            ex.map(lambda item: _file_capture_timestamp(item[1], None), pending),
+        ):
+            out[i] = ts
+    return out
 
 
 @dataclass
@@ -678,41 +739,94 @@ class LocalPhotoInfo:
     paired_raw: Optional[str] = None
 
 
-def _collect_folder_state(folder_path: str) -> Tuple[
+def _collect_folder_state(
+    folder_path: str,
+    *,
+    parallel_files: bool = True,
+    ts_executor: Optional[ThreadPoolExecutor] = None,
+) -> Tuple[
     List[LocalPhotoInfo],  # kept dir files
     List[LocalPhotoInfo],  # reject dir files
     Dict[str, str],        # kept paired jpeg -> raw
     Dict[str, str],        # reject paired jpeg -> raw
 ]:
     """Inspect a Kestrel folder (kept files, _KESTREL_Rejects, DB, scenedata, pairs)."""
+    import csv as _csv
+
     kestrel_dir = os.path.join(folder_path, KESTREL_DIR_NAME)
     rejects_dir = os.path.join(folder_path, REJECTS_DIRNAME)
 
-    # Load DB + scenedata for culled / favorite / capture_time metadata.
+    # Load DB + cull_session + scenedata for culled / favorite / capture_time metadata.
     culled_map: Dict[str, str] = {}
     db_ts_map: Dict[str, float] = {}
     fav_set: Set[str] = set()
 
     if os.path.isdir(kestrel_dir):
-        try:
-            db, _ = load_database(kestrel_dir, "pipeline")
-            if db is not None and not db.empty and "filename" in db.columns:
-                has_culled = "culled" in db.columns
-                has_ct = "capture_time" in db.columns
-                for _, row in db.iterrows():
-                    fn = str(row["filename"] or "").strip()
-                    if not fn:
-                        continue
-                    if has_culled:
-                        c = str(row["culled"] or "").strip().lower()
+        # Fast direct CSV read (avoids pandas load + iterrows overhead across 100+ folders).
+        db_csv_path = os.path.join(kestrel_dir, "kestrel_database.csv")
+        if os.path.isfile(db_csv_path):
+            try:
+                with open(db_csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = _csv.DictReader(f)
+                    for row in reader:
+                        fn = str(row.get("filename") or "").strip()
+                        if not fn:
+                            continue
+                        c = str(row.get("culled") or "").strip().lower()
                         if c in ("accept", "reject"):
                             culled_map[fn] = c
-                    if has_ct:
-                        ts = _parse_iso_timestamp(row["capture_time"])
-                        if ts is not None:
-                            db_ts_map[fn] = ts
-        except Exception:
-            pass
+                        ct_raw = row.get("capture_time")
+                        if ct_raw:
+                            ts = _parse_iso_timestamp(ct_raw)
+                            if ts is not None:
+                                db_ts_map[fn] = ts
+                        fav_v = str(row.get("favorite") or "").strip().lower()
+                        best_v = str(row.get("best") or "").strip().lower()
+                        if fav_v in ("1", "true", "yes") or best_v in ("1", "true", "yes"):
+                            fav_set.add(fn)
+            except Exception:
+                # Fallback to pandas loader if CSV is unusual
+                try:
+                    db, _ = load_database(kestrel_dir, "pipeline")
+                    if db is not None and not db.empty and "filename" in db.columns:
+                        has_culled = "culled" in db.columns
+                        has_ct = "capture_time" in db.columns
+                        for _, row in db.iterrows():
+                            fn = str(row["filename"] or "").strip()
+                            if not fn:
+                                continue
+                            if has_culled:
+                                c = str(row["culled"] or "").strip().lower()
+                                if c in ("accept", "reject"):
+                                    culled_map[fn] = c
+                            if has_ct:
+                                ts = _parse_iso_timestamp(row["capture_time"])
+                                if ts is not None:
+                                    db_ts_map[fn] = ts
+                except Exception:
+                    pass
+
+        # Reuse capture_time recorded in cull_session.json moved_rows so files
+        # moved to _KESTREL_Rejects/ don't need slow disk EXIF parses.
+        cs_path = os.path.join(kestrel_dir, "cull_session.json")
+        if os.path.isfile(cs_path):
+            try:
+                with open(cs_path, "r", encoding="utf-8") as f:
+                    cs = json.load(f)
+                for p in (cs.get("passes") or []):
+                    if not isinstance(p, dict):
+                        continue
+                    for mr in (p.get("moved_rows") or []):
+                        if not isinstance(mr, dict):
+                            continue
+                        mfn = str(mr.get("filename") or "").strip()
+                        mct = mr.get("capture_time")
+                        if mfn and mct and mfn not in db_ts_map:
+                            ts = _parse_iso_timestamp(mct)
+                            if ts is not None:
+                                db_ts_map[mfn] = ts
+            except Exception:
+                pass
 
         try:
             sd = load_scenedata(kestrel_dir)
@@ -746,8 +860,24 @@ def _collect_folder_state(folder_path: str) -> Tuple[
     _, kept_jpeg_to_raw = resolve_raw_jpeg_pairs(kept_names, folder=folder_path)
     kept_raw_to_jpeg = {raw: jpg for jpg, raw in kept_jpeg_to_raw.items()}
 
-    _, rej_jpeg_to_raw = resolve_raw_jpeg_pairs(reject_names, folder=rejects_dir)
-    rej_raw_to_jpeg = {raw: jpg for jpg, raw in rej_jpeg_to_raw.items()}
+    # Every image inside _KESTREL_Rejects/ is already rejected and checked
+    # individually for iCloud pruning, so we don't need full EXIF pair-matching
+    # across thousands of rejected files (which was the dominant preview bottleneck).
+    # Fast stem-only lookup is only used as a timestamp hint when cull_session.json
+    # recorded the RAW's capture_time but not its companion JPEG's.
+    rej_jpeg_to_raw: Dict[str, str] = {}
+    rej_raw_to_jpeg: Dict[str, str] = {}
+    if reject_names:
+        rej_raw_by_stem: Dict[str, str] = {}
+        for fn in reject_names:
+            if is_raw_filename(fn):
+                rej_raw_by_stem.setdefault(os.path.splitext(fn)[0].lower(), fn)
+        for fn in reject_names:
+            if is_jpeg_filename(fn):
+                owner = rej_raw_by_stem.get(os.path.splitext(fn)[0].lower())
+                if owner:
+                    rej_jpeg_to_raw[fn] = owner
+                    rej_raw_to_jpeg.setdefault(owner, fn)
 
     def _build_list(
         names: List[str],
@@ -756,9 +886,26 @@ def _collect_folder_state(folder_path: str) -> Tuple[
         jpeg_to_raw: Dict[str, str],
         raw_to_jpeg: Dict[str, str],
     ) -> List[LocalPhotoInfo]:
-        items: List[LocalPhotoInfo] = []
+        ts_inputs: List[Tuple[str, Optional[float]]] = []
         for fn in names:
             fp = os.path.join(base_dir, fn)
+            partner_raw = jpeg_to_raw.get(fn)
+            partner_jpg = raw_to_jpeg.get(fn)
+            hint_ts = db_ts_map.get(fn)
+            if hint_ts is None and partner_raw:
+                hint_ts = db_ts_map.get(partner_raw)
+            if hint_ts is None and partner_jpg:
+                hint_ts = db_ts_map.get(partner_jpg)
+            ts_inputs.append((fp, hint_ts))
+
+        resolved_ts = (
+            _resolve_timestamps_parallel(ts_inputs, executor=ts_executor)
+            if (parallel_files or ts_executor is not None)
+            else [_file_capture_timestamp(fp, hint) for fp, hint in ts_inputs]
+        )
+
+        items: List[LocalPhotoInfo] = []
+        for fn, (fp, _), ts in zip(names, ts_inputs, resolved_ts):
             partner_raw = jpeg_to_raw.get(fn)
             partner_jpg = raw_to_jpeg.get(fn)
             # Inherit culled / favorite from partner so RAW+JPEG pairs stay consistent.
@@ -772,7 +919,6 @@ def _collect_folder_state(folder_path: str) -> Tuple[
                 or (partner_raw is not None and partner_raw in fav_set)
                 or (partner_jpg is not None and partner_jpg in fav_set)
             )
-            ts = _file_capture_timestamp(fp, db_ts_map.get(fn))
             items.append(
                 LocalPhotoInfo(
                     filename=fn,
@@ -1347,7 +1493,7 @@ def plan_icloud_sync_batch(
     batch = BatchSyncPlan(config=config.to_dict())
 
     seen_norm: Set[str] = set()
-    eligible: List[str] = []
+    unique_paths: List[str] = []
     for raw_path in folder_paths:
         if not raw_path or not os.path.isdir(raw_path):
             continue
@@ -1355,7 +1501,19 @@ def plan_icloud_sync_batch(
         if norm in seen_norm:
             continue
         seen_norm.add(norm)
-        ready, reason, info = is_folder_fully_analyzed(raw_path, inspect_fn=inspect_fn)
+        unique_paths.append(raw_path)
+
+    workers = min(12, max(4, (os.cpu_count() or 4)))
+
+    # Inspect folder readiness in parallel across all workspace folders.
+    if len(unique_paths) >= 4 and inspect_fn is None:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            inspected = list(ex.map(lambda p: is_folder_fully_analyzed(p, inspect_fn=None), unique_paths))
+    else:
+        inspected = [is_folder_fully_analyzed(p, inspect_fn=inspect_fn) for p in unique_paths]
+
+    eligible: List[str] = []
+    for raw_path, (ready, reason, info) in zip(unique_paths, inspected):
         if not ready:
             if reason != "internal_folder":
                 batch.skipped_folders.append(
@@ -1374,16 +1532,30 @@ def plan_icloud_sync_batch(
     if not eligible:
         return batch
 
-    # Collect local folder states + tracked local_ids + date ranges across all eligible folders.
+    # Collect local folder states in parallel across eligible folders, sharing a
+    # dedicated EXIF thread pool so any single folder with many uncached files
+    # fans out across all cores instead of bottlenecking on one thread.
     folder_states: Dict[str, Tuple[List[LocalPhotoInfo], List[LocalPhotoInfo], Dict[str, str], Dict[str, str]]] = {}
+    if len(eligible) >= 2:
+        with ThreadPoolExecutor(max_workers=min(workers, len(eligible))) as folder_ex, \
+                ThreadPoolExecutor(max_workers=workers) as exif_ex:
+            results = list(
+                folder_ex.map(
+                    lambda fp: _collect_folder_state(fp, parallel_files=True, ts_executor=exif_ex),
+                    eligible,
+                )
+            )
+        for fp, fstate in zip(eligible, results):
+            folder_states[fp] = fstate
+    else:
+        folder_states[eligible[0]] = _collect_folder_state(eligible[0], parallel_files=True)
+
     all_tracked_ids: List[str] = []
     raw_ranges: List[Tuple[float, float]] = []
     needs_full_fetch = False
 
     for fp in eligible:
-        fstate = _collect_folder_state(fp)
-        folder_states[fp] = fstate
-        kept_items, reject_items, _, _ = fstate
+        kept_items, reject_items, _, _ = folder_states[fp]
         st = load_sync_state(fp)
         for rec in (st.get("synced") or {}).values():
             if isinstance(rec, dict) and rec.get("local_id"):
