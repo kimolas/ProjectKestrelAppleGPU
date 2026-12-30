@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from kestrel_analyzer.atomic_io import write_json_atomic
@@ -73,6 +75,45 @@ class ICloudPhotosBridgeMixin:
     """Bridge methods for macOS iCloud Photos 2-way sync."""
 
     _icloud_backend: Optional[PhotosBackend] = None
+
+    def _icloud_progress_lock(self) -> threading.Lock:
+        lock = getattr(self, "_icloud_sync_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._icloud_sync_lock = lock
+        return lock
+
+    def _set_icloud_progress(self, payload: Dict[str, Any]) -> None:
+        with self._icloud_progress_lock():
+            cur = dict(getattr(self, "_icloud_sync_progress", None) or {})
+            cur.update(payload)
+            self._icloud_sync_progress = cur
+
+    def get_icloud_photos_sync_progress(self) -> Dict[str, Any]:
+        """Return live progress snapshot for an active or completed iCloud Photos sync."""
+        with self._icloud_progress_lock():
+            cur = dict(getattr(self, "_icloud_sync_progress", None) or {})
+        if not cur:
+            return {
+                "success": True,
+                "active": False,
+                "phase": "idle",
+                "percent": 0,
+                "completed": 0,
+                "total": 0,
+                "folder": "",
+                "folder_index": 0,
+                "total_folders": 0,
+                "imported": 0,
+                "errors": 0,
+                "elapsed_sec": 0.0,
+                "message": "",
+            }
+        started = cur.pop("_started_monotonic", None)
+        if started is not None:
+            cur["elapsed_sec"] = round(max(0.0, time.monotonic() - float(started)), 1)
+        cur["success"] = True
+        return cur
 
     def _get_icloud_backend(self) -> PhotosBackend:
         backend = getattr(self, "_icloud_backend", None)
@@ -189,13 +230,33 @@ class ICloudPhotosBridgeMixin:
             ok, auth_msg = backend.ensure_authorized()
             if not ok:
                 return {"success": False, "authorized": False, "error": auth_msg}
-            res = apply_icloud_sync(
-                root_real,
-                cfg,
-                backend,
-                reject_fn=lambda root, names: self.move_rejects_to_folder(root, names),
-                update_favorites_fn=self._mark_favorites_in_kestrel,
+            self._set_icloud_progress(
+                {
+                    "active": True,
+                    "phase": "planning",
+                    "percent": 0,
+                    "completed": 0,
+                    "total": 0,
+                    "folder": os.path.basename(root_real),
+                    "folder_index": 1,
+                    "total_folders": 1,
+                    "imported": 0,
+                    "errors": 0,
+                    "message": "Starting sync…",
+                    "_started_monotonic": time.monotonic(),
+                }
             )
+            try:
+                res = apply_icloud_sync(
+                    root_real,
+                    cfg,
+                    backend,
+                    reject_fn=lambda root, names: self.move_rejects_to_folder(root, names),
+                    update_favorites_fn=self._mark_favorites_in_kestrel,
+                    progress_cb=lambda ev: self._set_icloud_progress({"active": True, **ev}),
+                )
+            finally:
+                self._set_icloud_progress({"active": False, "phase": "done", "percent": 100})
             info(
                 f"[iCloudSync] {os.path.basename(root_real)}: "
                 f"imported={res.get('imported', 0)} "
@@ -276,13 +337,33 @@ class ICloudPhotosBridgeMixin:
             ok, auth_msg = backend.ensure_authorized()
             if not ok:
                 return {"success": False, "authorized": False, "error": auth_msg}
-            res = apply_icloud_sync_batch(
-                roots,
-                cfg,
-                backend,
-                reject_fn=lambda root, names: self.move_rejects_to_folder(root, names),
-                update_favorites_fn=self._mark_favorites_in_kestrel,
+            self._set_icloud_progress(
+                {
+                    "active": True,
+                    "phase": "planning",
+                    "percent": 0,
+                    "completed": 0,
+                    "total": 0,
+                    "folder": "",
+                    "folder_index": 0,
+                    "total_folders": len(roots),
+                    "imported": 0,
+                    "errors": 0,
+                    "message": f"Starting sync ({len(roots)} folder(s))…",
+                    "_started_monotonic": time.monotonic(),
+                }
             )
+            try:
+                res = apply_icloud_sync_batch(
+                    roots,
+                    cfg,
+                    backend,
+                    reject_fn=lambda root, names: self.move_rejects_to_folder(root, names),
+                    update_favorites_fn=self._mark_favorites_in_kestrel,
+                    progress_cb=lambda ev: self._set_icloud_progress({"active": True, **ev}),
+                )
+            finally:
+                self._set_icloud_progress({"active": False, "phase": "done", "percent": 100})
             info(
                 f"[iCloudSync] batch ({res.get('synced_folders', 0)} folders, "
                 f"{len(res.get('skipped_folders', []))} skipped): "

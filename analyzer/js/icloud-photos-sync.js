@@ -162,6 +162,16 @@
         </div>
 
         <div data-f="previewBox" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.1);min-height:48px;"></div>
+        <div data-f="progressBox" style="display:none;margin-top:12px;padding:12px 14px;border-radius:8px;background:rgba(91,156,246,0.08);border:1px solid rgba(91,156,246,0.28);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;font-weight:600;">
+            <span data-f="progMsg" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Syncing…</span>
+            <span data-f="progPct" style="font-variant-numeric:tabular-nums;color:var(--accent,#5b9cf6);flex-shrink:0;">0%</span>
+          </div>
+          <div style="margin-top:8px;height:8px;border-radius:999px;background:rgba(255,255,255,0.10);overflow:hidden;">
+            <div data-f="progFill" style="height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,var(--accent,#5b9cf6),#7cb3ff);transition:width 0.25s ease;"></div>
+          </div>
+          <div data-f="progMeta" style="margin-top:6px;font-size:12px;opacity:0.8;font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div>
+        </div>
       </div>
       <div class="kdlg-footer">
         <button type="button" class="k-btn--quiet" data-f="refresh"></button>
@@ -203,7 +213,72 @@
     elCustomAlbum.value = cfg.custom_album || '';
     elCustomAlbum.style.display = elAlbumMode.value === 'custom' ? '' : 'none';
 
-    return { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum };
+    function fmtDuration(sec) {
+      const s = Math.max(0, Math.round(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m > 0 ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
+    }
+
+    function updateProgressUi(st, fallbackTotal) {
+      const box = f('progressBox');
+      if (!box) return;
+      box.style.display = '';
+      const pct = Math.max(0, Math.min(100, Number(st?.percent || 0)));
+      const completed = Number(st?.completed || 0);
+      const total = Number(st?.total || fallbackTotal || 0);
+      const imported = Number(st?.imported || 0);
+      const errs = Number(st?.errors || 0);
+      const elapsed = Number(st?.elapsed_sec || 0);
+      f('progMsg').textContent = st?.message || TEXT.applying;
+      f('progPct').textContent = `${pct}%`;
+      f('progFill').style.width = `${Math.max(pct, st?.phase === 'planning' ? 4 : pct)}%`;
+
+      const leftParts = [];
+      if (total > 0) leftParts.push(`${completed.toLocaleString()} / ${total.toLocaleString()} photos`);
+      else if (imported > 0) leftParts.push(`${imported.toLocaleString()} imported`);
+      if (errs > 0) leftParts.push(`${errs} error${errs === 1 ? '' : 's'}`);
+
+      const rightParts = [];
+      if (elapsed >= 1) rightParts.push(`${fmtDuration(elapsed)} elapsed`);
+      if (total > 0 && completed >= 5 && completed < total && elapsed >= 1.5) {
+        const rate = completed / elapsed;
+        const eta = (total - completed) / rate;
+        if (Number.isFinite(eta) && eta >= 1) rightParts.push(`~${fmtDuration(eta)} left`);
+      }
+      f('progMeta').innerHTML = `<span>${escapeHtml(leftParts.join(' · ') || 'Preparing…')}</span><span>${escapeHtml(rightParts.join(' · '))}</span>`;
+    }
+
+    function startProgressPolling(api, fallbackTotal) {
+      let stopped = false;
+      updateProgressUi({ phase: 'planning', percent: 2, message: TEXT.applying, completed: 0, total: fallbackTotal }, fallbackTotal);
+      if (!api?.get_icloud_photos_sync_progress) {
+        return () => { stopped = true; };
+      }
+      let inflight = false;
+      const tick = async () => {
+        if (stopped || inflight) return;
+        inflight = true;
+        try {
+          const st = await api.get_icloud_photos_sync_progress();
+          if (!stopped && st && st.success) {
+            updateProgressUi(st, fallbackTotal);
+          }
+        } catch (_e) {
+          // ignore transient bridge poll error
+        } finally {
+          inflight = false;
+        }
+      };
+      const id = window.setInterval(tick, 250);
+      tick();
+      return () => {
+        stopped = true;
+        window.clearInterval(id);
+      };
+    }
+
+    return { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum, startProgressPolling };
   }
 
   async function open(folderPath, onAfterApply) {
@@ -233,8 +308,11 @@
     }
 
     const ui = buildDialog(folderPath, cfg);
-    const { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum } = ui;
+    const { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum, startProgressPolling } = ui;
     let previewSeq = 0;
+    let lastPlanImportTotal = 0;
+    let isSyncing = false;
+    dlg.addEventListener('cancel', (ev) => { if (isSyncing) ev.preventDefault(); });
 
     const currentOptions = () => ({
       format_mode: elFormat.value,
@@ -257,6 +335,7 @@
         plan = { success: false, error: String(e) };
       }
       if (seq !== previewSeq) return;
+      lastPlanImportTotal = Number(plan?.counts?.to_import || 0);
       f('previewBox').innerHTML = renderPreviewHtml(plan);
       f('apply').disabled = !(plan && plan.success && plan.has_changes);
     }
@@ -276,13 +355,18 @@
 
     f('apply').addEventListener('click', async () => {
       const opts = currentOptions();
+      isSyncing = true;
       dlg.querySelectorAll('button, input, select').forEach((el) => { el.disabled = true; });
       f('apply').textContent = TEXT.applying;
+      const stopPoll = startProgressPolling(api, lastPlanImportTotal);
       let res;
       try {
         res = await api.apply_icloud_photos_sync(folderPath, opts);
       } catch (e) {
         res = { success: false, error: String(e) };
+      } finally {
+        stopPoll();
+        isSyncing = false;
       }
       dlg.close();
       showToast(formatSummaryToast(res), 8000);
@@ -413,13 +497,16 @@
     }
 
     const ui = buildDialog(`${paths.length} workspace folders`, cfg);
-    const { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum } = ui;
+    const { dlg, f, elFormat, elScope, elPrune, elTwoWay, elAlbumMode, elCustomAlbum, startProgressPolling } = ui;
     dlg.querySelector('#icloudSyncTitle').textContent = T('Sync workspace with iCloud Photos');
     f('subtitle').textContent = T('Two-way sync for all fully-analyzed folders in your workspace ({n} checked). Unfinished folders are automatically skipped.', { n: paths.length });
     const folderOpt = elAlbumMode.querySelector('option[value="folder"]');
     if (folderOpt) folderOpt.textContent = T('Each folder’s name');
 
     let previewSeq = 0;
+    let lastPlanImportTotal = 0;
+    let isSyncing = false;
+    dlg.addEventListener('cancel', (ev) => { if (isSyncing) ev.preventDefault(); });
 
     const currentOptions = () => ({
       format_mode: elFormat.value,
@@ -452,6 +539,7 @@
         plan = { success: false, error: String(e) };
       }
       if (seq !== previewSeq) return;
+      lastPlanImportTotal = Number(plan?.totals?.to_import || 0);
       f('previewBox').innerHTML = renderBatchPreviewHtml(plan);
       const ok = Boolean(plan && plan.success && plan.has_changes);
       dlg.querySelectorAll('.ic-batch-folder-cb').forEach((cb) => {
@@ -477,13 +565,18 @@
       const chosen = selectedFolderPaths();
       if (!chosen.length) return;
       const opts = currentOptions();
+      isSyncing = true;
       dlg.querySelectorAll('button, input, select').forEach((el) => { el.disabled = true; });
       f('apply').textContent = TEXT.applying;
+      const stopPoll = startProgressPolling(api, lastPlanImportTotal);
       let res;
       try {
         res = await api.apply_icloud_photos_sync_batch(chosen, opts);
       } catch (e) {
         res = { success: false, error: String(e) };
+      } finally {
+        stopPoll();
+        isSyncing = false;
       }
       dlg.close();
       showToast(formatBatchSummaryToast(res), 9000);

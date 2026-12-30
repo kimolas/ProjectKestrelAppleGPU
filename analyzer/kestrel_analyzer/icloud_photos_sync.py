@@ -620,6 +620,7 @@ class PhotoKitBackend:
         *,
         favorite_paths: Set[str],
         album_name: Optional[str] = None,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, str]:
         self.last_import_errors = []
         paths = [str(p) for p in file_paths if p and os.path.isfile(p)]
@@ -636,6 +637,24 @@ class PhotoKitBackend:
         lib = PHPhotoLibrary.sharedPhotoLibrary()
         album_obj = self._ensure_album_obj(album_name) if album_name else None
         imported: Dict[str, str] = {}
+        processed = 0
+        total_paths = len(paths)
+
+        def _emit(phase: str, hydrating: int = 0) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(
+                        {
+                            "phase": phase,
+                            "chunk_done": processed,
+                            "chunk_total": total_paths,
+                            "chunk_imported": len(imported),
+                            "chunk_errors": len(self.last_import_errors),
+                            "hydrating_count": hydrating,
+                        }
+                    )
+                except Exception:
+                    pass
 
         def _run_batch(batch_paths: Sequence[str]) -> Tuple[bool, Any, Dict[str, str]]:
             batch_ids: Dict[str, str] = {}
@@ -669,22 +688,26 @@ class PhotoKitBackend:
 
         # Import in moderate batches (25 files) so progress is resilient and memory stays bounded.
         batch_size = 25
-        for start in range(0, len(paths), batch_size):
+        for start in range(0, total_paths, batch_size):
             chunk = paths[start : start + batch_size]
 
             # Hydrate any iCloud Drive evicted (SF_DATALESS) files in this chunk BEFORE
             # handing URLs to photolibraryd (otherwise libcopyfile fails with error 3302).
             dataless = [fp for fp in chunk if _is_dataless_file(fp)]
             if dataless:
+                _emit("hydrating", hydrating=len(dataless))
                 if len(dataless) == 1:
                     _materialize_if_dataless(dataless[0], force_read=True)
                 else:
                     with ThreadPoolExecutor(max_workers=min(6, len(dataless))) as pool:
                         list(pool.map(lambda p: _materialize_if_dataless(p, force_read=True), dataless))
 
+            _emit("importing")
             ok, err, chunk_ids = _run_batch(chunk)
             if ok:
                 imported.update(chunk_ids)
+                processed += len(chunk)
+                _emit("importing")
                 continue
 
             # Batch failed: fall back to single-file import so one bad/evicted file never
@@ -696,6 +719,8 @@ class PhotoKitBackend:
                     imported.update(one_ids)
                 else:
                     self.last_import_errors.append(f"{os.path.basename(fp)}: {err1}")
+                processed += 1
+                _emit("importing")
 
         return imported
 
@@ -1453,8 +1478,30 @@ def apply_icloud_sync(
     *,
     reject_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
     update_favorites_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Execute a 2-way iCloud Photos sync plan and persist updated sync state."""
+    folder_label = os.path.basename(os.path.normpath(folder_path)) or folder_path
+
+    def _emit(**kw: Any) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(kw)
+            except Exception:
+                pass
+
+    _emit(
+        phase="planning",
+        folder=folder_label,
+        folder_index=1,
+        total_folders=1,
+        completed=0,
+        total=0,
+        imported=0,
+        errors=0,
+        percent=0,
+        message=f"Checking iCloud Photos library for {folder_label}…",
+    )
     plan = plan_icloud_sync(folder_path, config, backend)
     state = load_sync_state(folder_path)
     synced_map: Dict[str, Dict[str, Any]] = state.setdefault("synced", {})
@@ -1468,6 +1515,7 @@ def apply_icloud_sync(
     rejected_in_kestrel: List[str] = []
     favs_to_icloud_count = 0
     favs_to_kestrel: List[str] = []
+    total_to_import = len(plan.to_import)
 
     # Record existing filename/timestamp matches in sync state so future 2-way syncs
     # know their exact localIdentifier even if nothing else changed!
@@ -1480,12 +1528,50 @@ def apply_icloud_sync(
 
     # 1. Import new kept/accepted/favorite photos into Photos.
     if plan.to_import:
+        _emit(
+            phase="importing",
+            folder=folder_label,
+            folder_index=1,
+            total_folders=1,
+            completed=0,
+            total=total_to_import,
+            imported=0,
+            errors=0,
+            percent=2,
+            message=f"Importing {folder_label} (0/{total_to_import})…",
+        )
         try:
             paths = [it["file_path"] for it in plan.to_import]
             fav_paths = {it["file_path"] for it in plan.to_import if it.get("favorite")}
-            id_by_path = backend.import_files(
-                paths, favorite_paths=fav_paths, album_name=plan.album_name
-            )
+            if isinstance(backend, PhotoKitBackend):
+                def _on_chunk(ev: Dict[str, Any]) -> None:
+                    done = int(ev.get("chunk_done") or 0)
+                    pct = int(round(2 + (done / max(1, total_to_import)) * 90))
+                    if ev.get("phase") == "hydrating":
+                        hyd = int(ev.get("hydrating_count") or 0)
+                        msg = f"Downloading {hyd} iCloud Drive file(s) in {folder_label}…"
+                    else:
+                        msg = f"Importing {folder_label} ({done}/{total_to_import})…"
+                    _emit(
+                        phase=ev.get("phase") or "importing",
+                        folder=folder_label,
+                        folder_index=1,
+                        total_folders=1,
+                        completed=done,
+                        total=total_to_import,
+                        imported=int(ev.get("chunk_imported") or 0),
+                        errors=len(errors) + int(ev.get("chunk_errors") or 0),
+                        percent=min(92, pct),
+                        message=msg,
+                    )
+
+                id_by_path = backend.import_files(
+                    paths, favorite_paths=fav_paths, album_name=plan.album_name, progress_cb=_on_chunk
+                )
+            else:
+                id_by_path = backend.import_files(
+                    paths, favorite_paths=fav_paths, album_name=plan.album_name
+                )
             for it in plan.to_import:
                 lid = id_by_path.get(it["file_path"])
                 if lid:
@@ -1504,6 +1590,18 @@ def apply_icloud_sync(
 
     # 2. Push Kestrel favorites -> Photos.
     if plan.favorites_to_icloud:
+        _emit(
+            phase="favorites",
+            folder=folder_label,
+            folder_index=1,
+            total_folders=1,
+            completed=total_to_import,
+            total=total_to_import,
+            imported=len(imported_files),
+            errors=len(errors),
+            percent=94,
+            message=f"Syncing {len(plan.favorites_to_icloud)} favorite(s) to iCloud Photos…",
+        )
         try:
             favs_to_icloud_count = backend.set_favorites(
                 [it["local_id"] for it in plan.favorites_to_icloud], favorite=True
@@ -1522,6 +1620,18 @@ def apply_icloud_sync(
 
     # 4. Prune Kestrel rejects (and paired JPEGs) from Photos in ONE batched delete call.
     if plan.to_prune_from_icloud:
+        _emit(
+            phase="pruning",
+            folder=folder_label,
+            folder_index=1,
+            total_folders=1,
+            completed=total_to_import,
+            total=total_to_import,
+            imported=len(imported_files),
+            errors=len(errors),
+            percent=96,
+            message=f"Pruning {len(plan.to_prune_from_icloud)} reject(s) from iCloud Photos…",
+        )
         try:
             del_ids = [it["local_id"] for it in plan.to_prune_from_icloud]
             pruned_count = backend.delete_assets(del_ids)
@@ -1578,6 +1688,19 @@ def apply_icloud_sync(
         save_sync_state(folder_path, state)
     except Exception as exc:
         errors.append(f"Could not save sync state: {exc}")
+
+    _emit(
+        phase="done",
+        folder=folder_label,
+        folder_index=1,
+        total_folders=1,
+        completed=total_to_import,
+        total=total_to_import,
+        imported=len(imported_files),
+        errors=len(errors),
+        percent=100,
+        message="Sync complete.",
+    )
 
     kestrel_changed = bool(rejected_in_kestrel or favs_to_kestrel)
     return {
@@ -1850,12 +1973,32 @@ def apply_icloud_sync_batch(
     inspect_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
     reject_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
     update_favorites_fn: Optional[Callable[[str, List[str]], Dict[str, Any]]] = None,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Execute 2-way iCloud Photos sync across all fully-analyzed folders in one batch.
 
     All rejected Photos assets across every folder are deleted in a SINGLE
     ``backend.delete_assets(...)`` call so macOS shows only one confirmation prompt.
     """
+    def _emit(**kw: Any) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(kw)
+            except Exception:
+                pass
+
+    _emit(
+        phase="planning",
+        folder="",
+        folder_index=0,
+        total_folders=len(folder_paths),
+        completed=0,
+        total=0,
+        imported=0,
+        errors=0,
+        percent=0,
+        message=f"Checking iCloud Photos library ({len(folder_paths)} folder(s))…",
+    )
     batch_plan = plan_icloud_sync_batch(folder_paths, config, backend, inspect_fn=inspect_fn)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1868,13 +2011,25 @@ def apply_icloud_sync_batch(
     total_skipped_jpegs = 0
     kestrel_changed_folders: List[str] = []
 
+    total_photos_to_import = sum(len(p.to_import) for p in batch_plan.folder_plans)
+    total_folders_to_process = len(batch_plan.folder_plans)
+    completed_photos = 0
+
+    def _pct_for(done_photos: int, folder_idx: int) -> int:
+        if total_photos_to_import > 0:
+            return min(93, int(round(2 + (done_photos / total_photos_to_import) * 91)))
+        if total_folders_to_process > 0:
+            return min(93, int(round(2 + (folder_idx / total_folders_to_process) * 91)))
+        return 93
+
     # Collect cross-folder Photos mutations so favorites & deletes each run in ONE batch!
     all_fav_ids_up: List[str] = []
     all_prune_entries: List[Tuple[str, Dict[str, Any]]] = []  # (folder_path, prune_item)
     seen_prune_ids: Set[str] = set()
 
-    for plan in batch_plan.folder_plans:
+    for f_idx, plan in enumerate(batch_plan.folder_plans, start=1):
         fp = plan.folder_path
+        folder_label = os.path.basename(os.path.normpath(fp)) or fp
         state = load_sync_state(fp)
         states_by_folder[fp] = state
         synced_map = state.setdefault("synced", {})
@@ -1893,12 +2048,59 @@ def apply_icloud_sync_batch(
 
         # 1. Import new files for this folder (so each folder gets its own album cleanly).
         if plan.to_import:
+            folder_base_done = completed_photos
+            folder_base_imported = total_imported
+            _emit(
+                phase="importing",
+                folder=folder_label,
+                folder_index=f_idx,
+                total_folders=total_folders_to_process,
+                completed=completed_photos,
+                total=total_photos_to_import,
+                imported=total_imported,
+                errors=len(errors),
+                percent=_pct_for(completed_photos, f_idx - 1),
+                message=f"Importing {folder_label} (folder {f_idx} of {total_folders_to_process})…",
+            )
             try:
                 paths = [it["file_path"] for it in plan.to_import]
                 fav_paths = {it["file_path"] for it in plan.to_import if it.get("favorite")}
-                id_by_path = backend.import_files(
-                    paths, favorite_paths=fav_paths, album_name=plan.album_name
-                )
+                if isinstance(backend, PhotoKitBackend):
+                    def _on_chunk(
+                        ev: Dict[str, Any],
+                        _fl: str = folder_label,
+                        _fi: int = f_idx,
+                        _base_done: int = folder_base_done,
+                        _base_imp: int = folder_base_imported,
+                    ) -> None:
+                        done_now = _base_done + int(ev.get("chunk_done") or 0)
+                        imp_now = _base_imp + int(ev.get("chunk_imported") or 0)
+                        err_now = len(errors) + int(ev.get("chunk_errors") or 0)
+                        if ev.get("phase") == "hydrating":
+                            hyd = int(ev.get("hydrating_count") or 0)
+                            msg = f"Downloading {hyd} iCloud Drive file(s) in {_fl} (folder {_fi} of {total_folders_to_process})…"
+                        else:
+                            msg = f"Importing {_fl} (folder {_fi} of {total_folders_to_process})…"
+                        _emit(
+                            phase=ev.get("phase") or "importing",
+                            folder=_fl,
+                            folder_index=_fi,
+                            total_folders=total_folders_to_process,
+                            completed=done_now,
+                            total=total_photos_to_import,
+                            imported=imp_now,
+                            errors=err_now,
+                            percent=_pct_for(done_now, _fi),
+                            message=msg,
+                        )
+
+                    id_by_path = backend.import_files(
+                        paths, favorite_paths=fav_paths, album_name=plan.album_name, progress_cb=_on_chunk
+                    )
+                else:
+                    id_by_path = backend.import_files(
+                        paths, favorite_paths=fav_paths, album_name=plan.album_name
+                    )
                 for it in plan.to_import:
                     lid = id_by_path.get(it["file_path"])
                     if lid:
@@ -1912,8 +2114,27 @@ def apply_icloud_sync_batch(
                         rej_from_photos.pop(it["filename"], None)
                 for imp_err in (getattr(backend, "last_import_errors", None) or ()):
                     errors.append(f"{os.path.basename(fp)}: import failed for {imp_err}")
+                # Persist per-folder state immediately so progress survives any interruption.
+                try:
+                    state["last_sync_utc"] = now_iso
+                    save_sync_state(fp, state)
+                except Exception:
+                    pass
             except Exception as exc:
                 errors.append(f"{os.path.basename(fp)}: import failed: {exc}")
+            completed_photos += len(plan.to_import)
+            _emit(
+                phase="importing",
+                folder=folder_label,
+                folder_index=f_idx,
+                total_folders=total_folders_to_process,
+                completed=completed_photos,
+                total=total_photos_to_import,
+                imported=total_imported,
+                errors=len(errors),
+                percent=_pct_for(completed_photos, f_idx),
+                message=f"Finished {folder_label} (folder {f_idx} of {total_folders_to_process})",
+            )
 
         # 2. Ensure existing matched assets are in this folder's album.
         if plan.album_name and plan.album_add_existing:
@@ -1977,6 +2198,18 @@ def apply_icloud_sync_batch(
     # 4. Single batched favorite push to Photos across all folders.
     total_favs_up = 0
     if all_fav_ids_up:
+        _emit(
+            phase="favorites",
+            folder="",
+            folder_index=total_folders_to_process,
+            total_folders=total_folders_to_process,
+            completed=completed_photos,
+            total=total_photos_to_import,
+            imported=total_imported,
+            errors=len(errors),
+            percent=95,
+            message=f"Syncing {len(all_fav_ids_up)} favorite(s) to iCloud Photos…",
+        )
         try:
             total_favs_up = backend.set_favorites(list(dict.fromkeys(all_fav_ids_up)), favorite=True)
         except Exception as exc:
@@ -1985,6 +2218,18 @@ def apply_icloud_sync_batch(
     # 5. Single batched delete across ALL folders -> ONE macOS confirmation prompt!
     total_pruned = 0
     if all_prune_entries:
+        _emit(
+            phase="pruning",
+            folder="",
+            folder_index=total_folders_to_process,
+            total_folders=total_folders_to_process,
+            completed=completed_photos,
+            total=total_photos_to_import,
+            imported=total_imported,
+            errors=len(errors),
+            percent=97,
+            message=f"Pruning {len(all_prune_entries)} reject(s) from iCloud Photos…",
+        )
         try:
             del_ids = [it["local_id"] for _, it in all_prune_entries]
             total_pruned = backend.delete_assets(del_ids)
@@ -2003,12 +2248,37 @@ def apply_icloud_sync_batch(
             errors.append(f"Prune from Photos failed: {exc}")
 
     # 6. Persist each synced folder's .kestrel/icloud_sync.json atomically.
+    _emit(
+        phase="saving",
+        folder="",
+        folder_index=total_folders_to_process,
+        total_folders=total_folders_to_process,
+        completed=completed_photos,
+        total=total_photos_to_import,
+        imported=total_imported,
+        errors=len(errors),
+        percent=99,
+        message="Saving sync state…",
+    )
     for fp, st in states_by_folder.items():
         st["last_sync_utc"] = now_iso
         try:
             save_sync_state(fp, st)
         except Exception as exc:
             errors.append(f"{os.path.basename(fp)}: could not save sync state: {exc}")
+
+    _emit(
+        phase="done",
+        folder="",
+        folder_index=total_folders_to_process,
+        total_folders=total_folders_to_process,
+        completed=completed_photos,
+        total=total_photos_to_import,
+        imported=total_imported,
+        errors=len(errors),
+        percent=100,
+        message="Sync complete.",
+    )
 
     return {
         "success": len(errors) == 0,

@@ -864,4 +864,60 @@ class TestPhotoKitSqliteFastPath:
         assert sync_mod._is_dataless_file(str(f)) is True
         assert sync_mod._materialize_if_dataless(str(f)) is True
 
+    def test_progress_callbacks_and_bridge_progress_snapshot(self, tmp_path, monkeypatch):
+        import api_bridge
+        import icloud_photos_bridge
+
+        t0 = 1_750_000_000.0
+        f1 = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["P1.ARW", "P2.ARW"],
+            timestamps={"P1.ARW": t0, "P2.ARW": t0 + 10},
+            folder_name="2026-06-01",
+        )
+        events: List[Dict[str, object]] = []
+        backend = FakePhotosBackend()
+        res = apply_icloud_sync_batch(
+            [str(f1)],
+            SyncConfig(format_mode="prefer_arw"),
+            backend,
+            progress_cb=lambda ev: events.append(dict(ev)),
+        )
+        assert res["success"] is True
+        assert res["imported"] == 2
+        phases = [e["phase"] for e in events]
+        assert phases[0] == "planning"
+        assert "importing" in phases
+        assert phases[-1] == "done"
+        assert events[-1]["percent"] == 100
+        assert events[-1]["completed"] == 2
+        assert events[-1]["total"] == 2
+
+        # Verify bridge get_icloud_photos_sync_progress() works idle -> post-apply
+        f2 = _build_folder(
+            tmp_path,
+            monkeypatch,
+            kept_files=["Q1.ARW", "Q2.ARW"],
+            timestamps={"Q1.ARW": t0 + 20, "Q2.ARW": t0 + 30},
+            folder_name="2026-06-02",
+        )
+        saved_settings: Dict[str, object] = {}
+        monkeypatch.setattr(icloud_photos_bridge, "load_persisted_settings", lambda: dict(saved_settings))
+        monkeypatch.setattr(icloud_photos_bridge, "save_persisted_settings", lambda d: saved_settings.update(d))
+        api = api_bridge.Api()
+        api._icloud_backend = FakePhotosBackend()
+        idle = api.get_icloud_photos_sync_progress()
+        assert idle["success"] is True and idle["active"] is False and idle["phase"] == "idle"
+
+        res2 = api.apply_icloud_photos_sync_batch([str(f2)], {"format_mode": "prefer_arw"})
+        assert res2["success"] is True
+        after = api.get_icloud_photos_sync_progress()
+        assert after["success"] is True
+        assert after["active"] is False
+        assert after["phase"] == "done"
+        assert after["percent"] == 100
+        assert after["imported"] == 2
+
+
 
