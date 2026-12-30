@@ -38,10 +38,13 @@ import os
 import sys
 import threading
 import time
+import bisect
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
+from urllib.parse import quote as _url_quote
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
 
 from .atomic_io import write_json_atomic
@@ -254,8 +257,129 @@ def _load_photokit() -> bool:
         return _PHOTOKIT_READY
 
 
+# Apple Core Data / Photos.sqlite epoch offset relative to Unix epoch (2001-01-01 UTC).
+_APPLE_CORE_DATA_EPOCH = 978307200.0
+_DEFAULT_PHOTOS_SQLITE = os.path.expanduser(
+    "~/Pictures/Photos Library.photoslibrary/database/Photos.sqlite"
+)
+
+
 class PhotoKitBackend:
     """Native macOS Photos.framework backend (iCloud Photos synced automatically by macOS)."""
+
+    def __init__(self, photos_sqlite_path: Optional[str] = None) -> None:
+        self._sqlite_path = photos_sqlite_path or _DEFAULT_PHOTOS_SQLITE
+        self._sqlite_verified: Optional[bool] = None
+        self._resource_name_cache: Dict[str, Tuple[str, ...]] = {}
+        self._cache_lock = threading.Lock()
+
+    def _sqlite_ro_uri(self) -> str:
+        return f"file:{_url_quote(self._sqlite_path, safe='/')}?mode=ro"
+
+    def _can_use_sqlite_fast_path(self) -> bool:
+        """Verify ``Photos.sqlite`` is readable AND matches the active PhotoKit library."""
+        if self._sqlite_verified is not None:
+            return self._sqlite_verified
+        if sys.platform != "darwin" or not self._sqlite_path or not os.path.isfile(self._sqlite_path):
+            self._sqlite_verified = False
+            return False
+        if self.auth_status() not in ("authorized", "limited"):
+            # Don't cache False before authorization is granted; re-check after user grants access.
+            return False
+        try:
+            import objc
+
+            PHAsset = objc.lookUpClass("PHAsset")
+            PHFetchOptions = objc.lookUpClass("PHFetchOptions")
+            opts = PHFetchOptions.alloc().init()
+            opts.setFetchLimit_(1)
+            probe = PHAsset.fetchAssetsWithOptions_(opts)
+            probe_uuid = None
+            if probe is not None and int(probe.count()) > 0:
+                lid = str(probe.objectAtIndex_(0).localIdentifier())
+                probe_uuid = lid.split("/", 1)[0]
+
+            con = sqlite3.connect(self._sqlite_ro_uri(), uri=True, timeout=2.0)
+            try:
+                if probe_uuid:
+                    hit = con.execute(
+                        "SELECT 1 FROM ZASSET WHERE ZUUID = ? LIMIT 1", (probe_uuid,)
+                    ).fetchone()
+                    self._sqlite_verified = hit is not None
+                else:
+                    # Only treat as matching an empty library if Photos.sqlite is also empty.
+                    cnt_row = con.execute(
+                        "SELECT COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE = 0 AND ZKIND = 0"
+                    ).fetchone()
+                    self._sqlite_verified = bool(cnt_row is not None and int(cnt_row[0]) == 0)
+            finally:
+                con.close()
+        except Exception:
+            self._sqlite_verified = False
+        return bool(self._sqlite_verified)
+
+    def _fetch_assets_sqlite(
+        self,
+        date_ranges: Optional[Sequence[Tuple[float, float]]] = None,
+        local_ids: Optional[Sequence[str]] = None,
+    ) -> List[PhotoAsset]:
+        """Fast read-only query against macOS ``Photos.sqlite`` (avoids 30k+ XPC calls)."""
+        con = sqlite3.connect(self._sqlite_ro_uri(), uri=True, timeout=3.0)
+        try:
+            base_sql = (
+                "SELECT a.ZUUID, attr.ZORIGINALFILENAME, a.ZFILENAME, "
+                "a.ZDATECREATED, a.ZFAVORITE, a.ZWIDTH, a.ZHEIGHT "
+                "FROM ZASSET a "
+                "LEFT JOIN ZADDITIONALASSETATTRIBUTES attr ON a.ZADDITIONALATTRIBUTES = attr.Z_PK "
+                "WHERE a.ZTRASHEDSTATE = 0 AND a.ZKIND = 0"
+            )
+            rows: List[tuple] = []
+            if local_ids is not None:
+                uuids = list(dict.fromkeys(str(x).split("/", 1)[0] for x in local_ids if x))
+                for i in range(0, len(uuids), 500):
+                    chunk = uuids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    rows.extend(con.execute(f"{base_sql} AND a.ZUUID IN ({ph})", chunk).fetchall())
+            elif date_ranges is not None:
+                seen_uuids: Set[str] = set()
+                for start_ts, end_ts in date_ranges:
+                    lo = float(start_ts) - _APPLE_CORE_DATA_EPOCH
+                    hi = float(end_ts) - _APPLE_CORE_DATA_EPOCH
+                    for r in con.execute(
+                        f"{base_sql} AND a.ZDATECREATED >= ? AND a.ZDATECREATED <= ?",
+                        (lo, hi),
+                    ).fetchall():
+                        if r[0] and r[0] not in seen_uuids:
+                            seen_uuids.add(r[0])
+                            rows.append(r)
+            else:
+                rows = con.execute(base_sql).fetchall()
+        finally:
+            con.close()
+
+        out: List[PhotoAsset] = []
+        for uuid_str, orig_fn, zfn, zdate, zfav, zw, zh in rows:
+            if not uuid_str:
+                continue
+            names: List[str] = []
+            if orig_fn:
+                names.append(str(orig_fn))
+            if zfn:
+                s_zfn = str(zfn)
+                if s_zfn not in names:
+                    names.append(s_zfn)
+            ts = (float(zdate) + _APPLE_CORE_DATA_EPOCH) if zdate is not None else None
+            out.append(
+                PhotoAsset(
+                    local_id=f"{uuid_str}/L0/001",
+                    original_filenames=tuple(names),
+                    creation_timestamp=ts,
+                    pixel_width=int(zw or 0),
+                    pixel_height=int(zh or 0),
+                    is_favorite=bool(zfav),
+                )
+            )
+        return out
 
     def is_available(self) -> bool:
         return _load_photokit()
@@ -300,8 +424,7 @@ class PhotoKitBackend:
             "System Settings → Privacy & Security → Photos.",
         )
 
-    @staticmethod
-    def _asset_to_dataclass(asset: Any) -> PhotoAsset:
+    def _asset_to_dataclass(self, asset: Any) -> PhotoAsset:
         import objc
 
         PHAssetResource = objc.lookUpClass("PHAssetResource")
@@ -311,29 +434,59 @@ class PhotoKitBackend:
         pw = int(asset.pixelWidth() or 0)
         ph = int(asset.pixelHeight() or 0)
         fav = bool(asset.isFavorite())
-        names: List[str] = []
-        try:
-            resources = PHAssetResource.assetResourcesForAsset_(asset)
-            for res in resources or []:
-                fn = res.originalFilename()
-                if fn:
-                    s = str(fn)
-                    if s not in names:
-                        names.append(s)
-        except Exception:
-            pass
+        with self._cache_lock:
+            cached = self._resource_name_cache.get(local_id)
+        if cached is not None:
+            names_tuple = cached
+        else:
+            names: List[str] = []
+            try:
+                resources = PHAssetResource.assetResourcesForAsset_(asset)
+                for res in resources or []:
+                    fn = res.originalFilename()
+                    if fn:
+                        s = str(fn)
+                        if s not in names:
+                            names.append(s)
+            except Exception:
+                pass
+            names_tuple = tuple(names)
+            with self._cache_lock:
+                self._resource_name_cache[local_id] = names_tuple
         return PhotoAsset(
             local_id=local_id,
-            original_filenames=tuple(names),
+            original_filenames=names_tuple,
             creation_timestamp=ts,
             pixel_width=pw,
             pixel_height=ph,
             is_favorite=fav,
         )
 
+    @staticmethod
+    def _ts_near_any(ts: Optional[float], sorted_targets: Sequence[float], tol: float = 6.0) -> bool:
+        if ts is None or not sorted_targets:
+            return True
+        idx = bisect.bisect_left(sorted_targets, ts)
+        if idx < len(sorted_targets) and abs(sorted_targets[idx] - ts) <= tol:
+            return True
+        if idx > 0 and abs(sorted_targets[idx - 1] - ts) <= tol:
+            return True
+        return False
+
     def fetch_assets(
-        self, date_range: Optional[Tuple[float, float]] = None
+        self,
+        date_range: Optional[Tuple[float, float]] = None,
+        *,
+        target_timestamps: Optional[Sequence[float]] = None,
     ) -> List[PhotoAsset]:
+        if self._can_use_sqlite_fast_path():
+            try:
+                return self._fetch_assets_sqlite(
+                    date_ranges=[date_range] if date_range is not None else None
+                )
+            except Exception:
+                self._sqlite_verified = False
+
         import objc
         from Foundation import NSDate, NSPredicate
 
@@ -360,14 +513,27 @@ class PhotoKitBackend:
         fetch_res = PHAsset.fetchAssetsWithOptions_(opts)
         out: List[PhotoAsset] = []
         count = int(fetch_res.count()) if fetch_res is not None else 0
+        sorted_targets = sorted(target_timestamps) if target_timestamps else None
         for i in range(count):
-            out.append(self._asset_to_dataclass(fetch_res.objectAtIndex_(i)))
+            asset = fetch_res.objectAtIndex_(i)
+            if sorted_targets is not None:
+                cdate = asset.creationDate()
+                ts = float(cdate.timeIntervalSince1970()) if cdate is not None else None
+                if not self._ts_near_any(ts, sorted_targets):
+                    continue
+            out.append(self._asset_to_dataclass(asset))
         return out
 
     def fetch_assets_by_ids(self, local_ids: Sequence[str]) -> Dict[str, PhotoAsset]:
         ids = [str(x) for x in local_ids if x]
         if not ids:
             return {}
+        if self._can_use_sqlite_fast_path():
+            try:
+                return {pa.local_id: pa for pa in self._fetch_assets_sqlite(local_ids=ids)}
+            except Exception:
+                self._sqlite_verified = False
+
         import objc
 
         PHAsset = objc.lookUpClass("PHAsset")
@@ -1552,6 +1718,8 @@ def plan_icloud_sync_batch(
 
     all_tracked_ids: List[str] = []
     raw_ranges: List[Tuple[float, float]] = []
+    all_local_ts: List[float] = []
+    has_untimed_local = False
     needs_full_fetch = False
 
     for fp in eligible:
@@ -1561,6 +1729,9 @@ def plan_icloud_sync_batch(
             if isinstance(rec, dict) and rec.get("local_id"):
                 all_tracked_ids.append(str(rec["local_id"]))
         ts_list = [it.capture_ts for it in (*kept_items, *reject_items) if it.capture_ts is not None]
+        if len(ts_list) < len(kept_items) + len(reject_items):
+            has_untimed_local = True
+        all_local_ts.extend(ts_list)
         if ts_list:
             raw_ranges.append((min(ts_list), max(ts_list)))
         elif kept_items or reject_items:
@@ -1570,12 +1741,32 @@ def plan_icloud_sync_batch(
     by_id: Dict[str, PhotoAsset] = (
         backend.fetch_assets_by_ids(list(dict.fromkeys(all_tracked_ids))) if all_tracked_ids else {}
     )
-    if needs_full_fetch:
+    target_ts = None if has_untimed_local else all_local_ts
+    if isinstance(backend, PhotoKitBackend) and backend._can_use_sqlite_fast_path():
+        try:
+            merged = None if needs_full_fetch else merge_date_ranges(raw_ranges)
+            for asset in backend._fetch_assets_sqlite(date_ranges=merged):
+                by_id.setdefault(asset.local_id, asset)
+        except Exception:
+            backend._sqlite_verified = False
+            merged = None if needs_full_fetch else merge_date_ranges(raw_ranges)
+            if merged is None:
+                for asset in backend.fetch_assets(date_range=None, target_timestamps=target_ts):
+                    by_id.setdefault(asset.local_id, asset)
+            else:
+                for lo, hi in merged:
+                    for asset in backend.fetch_assets(date_range=(lo, hi), target_timestamps=target_ts):
+                        by_id.setdefault(asset.local_id, asset)
+    elif needs_full_fetch:
         for asset in backend.fetch_assets(date_range=None):
             by_id.setdefault(asset.local_id, asset)
     else:
         for lo, hi in merge_date_ranges(raw_ranges):
-            for asset in backend.fetch_assets(date_range=(lo, hi)):
+            if isinstance(backend, PhotoKitBackend):
+                assets_chunk = backend.fetch_assets(date_range=(lo, hi), target_timestamps=target_ts)
+            else:
+                assets_chunk = backend.fetch_assets(date_range=(lo, hi))
+            for asset in assets_chunk:
                 by_id.setdefault(asset.local_id, asset)
 
     assets_by_name = _index_assets_by_filename(by_id.values())

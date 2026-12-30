@@ -757,3 +757,93 @@ class TestWorkspaceBatchSync:
         assert res["success"] is True
         assert res["synced_folders"] == 1
         assert res["imported"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Photos.sqlite fast-path & timestamp pre-filtering unit tests
+# ---------------------------------------------------------------------------
+
+
+class TestPhotoKitSqliteFastPath:
+    def _create_mock_photos_db(self, db_path: Path) -> None:
+        import sqlite3
+
+        epoch = sync_mod._APPLE_CORE_DATA_EPOCH
+        con = sqlite3.connect(str(db_path))
+        con.executescript(
+            """
+            CREATE TABLE ZADDITIONALASSETATTRIBUTES (
+                Z_PK INTEGER PRIMARY KEY,
+                ZORIGINALFILENAME TEXT
+            );
+            CREATE TABLE ZASSET (
+                Z_PK INTEGER PRIMARY KEY,
+                ZUUID TEXT,
+                ZFILENAME TEXT,
+                ZDATECREATED REAL,
+                ZFAVORITE INTEGER,
+                ZWIDTH INTEGER,
+                ZHEIGHT INTEGER,
+                ZTRASHEDSTATE INTEGER,
+                ZKIND INTEGER,
+                ZADDITIONALATTRIBUTES INTEGER
+            );
+            """
+        )
+        t0 = 1_750_000_000.0
+        con.executemany(
+            "INSERT INTO ZADDITIONALASSETATTRIBUTES (Z_PK, ZORIGINALFILENAME) VALUES (?, ?)",
+            [
+                (1, "DSC0001.ARW"),
+                (2, "DSC0002.JPG"),
+                (3, "TRASHED.ARW"),
+                (4, "VIDEO.MOV"),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO ZASSET VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "UUID-AAA", "UUID-AAA.arw", t0 - epoch, 1, 6000, 4000, 0, 0, 1),
+                (2, "UUID-BBB", "UUID-BBB.jpeg", (t0 + 86400.0) - epoch, 0, 4000, 3000, 0, 0, 2),
+                # Trashed photo -> MUST be excluded
+                (3, "UUID-TRASH", "UUID-TRASH.arw", t0 - epoch, 0, 6000, 4000, 1, 0, 3),
+                # Video (ZKIND = 1) -> MUST be excluded
+                (4, "UUID-VID", "UUID-VID.mov", t0 - epoch, 0, 1920, 1080, 0, 1, 4),
+            ],
+        )
+        con.commit()
+        con.close()
+
+    def test_fetch_assets_sqlite_filters_trashed_videos_date_ranges_and_ids(self, tmp_path):
+        db_path = tmp_path / "Photos Library.sqlite"
+        self._create_mock_photos_db(db_path)
+        backend = sync_mod.PhotoKitBackend(photos_sqlite_path=str(db_path))
+
+        all_assets = backend._fetch_assets_sqlite()
+        assert {a.local_id for a in all_assets} == {"UUID-AAA/L0/001", "UUID-BBB/L0/001"}
+        by_id = {a.local_id: a for a in all_assets}
+        a1 = by_id["UUID-AAA/L0/001"]
+        assert a1.original_filenames == ("DSC0001.ARW", "UUID-AAA.arw")
+        assert abs((a1.creation_timestamp or 0.0) - 1_750_000_000.0) < 1e-6
+        assert a1.is_favorite is True
+        assert (a1.pixel_width, a1.pixel_height) == (6000, 4000)
+
+        # Date range query returns only matching window without duplicates across overlapping ranges
+        t0 = 1_750_000_000.0
+        ranged = backend._fetch_assets_sqlite(
+            date_ranges=[(t0 - 10.0, t0 + 10.0), (t0 - 5.0, t0 + 5.0)]
+        )
+        assert [a.local_id for a in ranged] == ["UUID-AAA/L0/001"]
+
+        # Local ID query accepts full localIdentifier or bare UUID
+        by_ids = backend._fetch_assets_sqlite(local_ids=["UUID-BBB/L0/001", "UUID-TRASH/L0/001"])
+        assert [a.local_id for a in by_ids] == ["UUID-BBB/L0/001"]
+
+    def test_ts_near_any_binary_search_helper(self):
+        targets = [100.0, 200.0, 500.0]
+        assert sync_mod.PhotoKitBackend._ts_near_any(105.5, targets, tol=6.0) is True
+        assert sync_mod.PhotoKitBackend._ts_near_any(94.1, targets, tol=6.0) is True
+        assert sync_mod.PhotoKitBackend._ts_near_any(107.0, targets, tol=6.0) is False
+        assert sync_mod.PhotoKitBackend._ts_near_any(None, targets, tol=6.0) is True
+        assert sync_mod.PhotoKitBackend._ts_near_any(100.0, [], tol=6.0) is True
+
