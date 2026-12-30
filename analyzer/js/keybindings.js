@@ -28,8 +28,8 @@
     { id: 'lastPhoto', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['End'], label: T('Last photo in scene') },
     { id: 'nextScene', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['Tab'], ctrlOk: true, label: T('Next scene'), note: T('Shift for previous') },
     { id: 'prevScene', kind: 'nav', group: 'nav', ctx: BOTH, keys: [], fixedLabel: T('Shift+Tab'), label: T('Previous scene') },
-    { id: 'prevBird', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['ArrowUp'], label: T('Previous bird') },
-    { id: 'nextBird', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['ArrowDown'], label: T('Next bird') },
+    { id: 'prevBird', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['ArrowUp'], label: T('Row up / Previous bird'), note: T('Moves up a row in Cull mode (Shift switches bird)') },
+    { id: 'nextBird', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['ArrowDown'], label: T('Row down / Next bird'), note: T('Moves down a row in Cull mode (Shift switches bird)') },
     { id: 'close', kind: 'nav', group: 'nav', ctx: BOTH, keys: ['Escape'], label: T('Close or end zoom') },
 
     { id: 'accept', kind: 'action', group: 'both', ctx: BOTH, keys: ['z', '7'], label: T('Accept'), note: T('Shift accepts the whole scene in Cull mode') },

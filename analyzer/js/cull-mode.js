@@ -477,6 +477,32 @@
     refreshSel();
   }
 
+  function stripColumns() {
+    const cards = S.el ? [...S.el.querySelectorAll('.cm-strip .cm-card')] : [];
+    if (cards.length < 2) return 1;
+    const top0 = cards[0].offsetTop;
+    let cols = 1;
+    while (cols < cards.length && Math.abs(cards[cols].offsetTop - top0) <= 4) cols += 1;
+    return cols;
+  }
+
+  function moveRow(dy) {
+    const list = currentList();
+    if (!list.length) return;
+    const i = list.indexOf(S.sel);
+    if (i < 0) { S.sel = list[0]; refreshSel(); return; }
+    const cols = stripColumns();
+    if (cols >= list.length) return;
+    const curRow = Math.floor(i / cols);
+    const lastRow = Math.floor((list.length - 1) / cols);
+    if (dy < 0 && curRow <= 0) return;
+    if (dy > 0 && curRow >= lastRow) return;
+    const j = Math.max(0, Math.min(list.length - 1, i + dy * cols));
+    if (list[j] === S.sel) return;
+    S.sel = list[j];
+    refreshSel();
+  }
+
   function isLastScene() {
     if (S.favView || !S.cur) return false;
     const done = confirmedSet();
@@ -1128,7 +1154,7 @@
     const item = (keys, text, cls = '') => (keys ? `<span${cls ? ` class="${cls}"` : ''}>${keys} ${text}</span>` : '');
     // One key per hint so the footer fits: the user's own key where they set one.
     const prevKey = KestrelKeys.userKeys('prevScene').length ? H('prevScene', true) : `${kb('Shift')}+${H('nextScene', true)}`;
-    let h = item(`${H('prevPhoto', true)}${H('nextPhoto', true)}`, k.photo)
+    let h = item(`${H('prevPhoto', true)}${H('nextPhoto', true)}${H('prevBird', true)}${H('nextBird', true)}`, k.photo)
       + item(`${kb('Ctrl')}+${H('prevPhoto', true)}${H('nextPhoto', true)}`, k.firstLast)
       + item(H('flip', true), k.flip)
       + item(`${kb('Shift')}+${H('accept', true)}${H('reject', true)}`, k.all)
@@ -1138,7 +1164,7 @@
       + item(prevKey, k.prevScene);
     const r = S.sel;
     if (r && !r.__moved && getRowCropRecords(r).length > 1) {
-      h += item(`${H('prevBird', true)}${H('nextBird', true)}`, k.switchBird, 'cm-birdkeys') + item(H('focusBird', true), k.focus, 'cm-birdkeys');
+      h += item(`${kb('Shift')}+${H('prevBird', true)}${H('nextBird', true)}`, k.switchBird, 'cm-birdkeys') + item(H('focusBird', true), k.focus, 'cm-birdkeys');
     }
     el('.cm-keys').innerHTML = h;
   }
@@ -1264,7 +1290,7 @@
     const map = {
       nextPhoto: () => move(1, hit.ctrl), prevPhoto: () => move(-1, hit.ctrl),
       firstPhoto: () => move(-1, true), lastPhoto: () => move(1, true),
-      nextBird: () => switchBird(1), prevBird: () => switchBird(-1),
+      nextBird: () => (sh ? switchBird(1) : moveRow(1)), prevBird: () => (sh ? switchBird(-1) : moveRow(-1)),
       flip: () => flip(r),
       accept: () => (sh ? setScene('accept') : setDecision(r, 'accept')),
       reject: () => (sh ? setScene('reject') : setDecision(r, 'reject')),

@@ -702,6 +702,47 @@ def test_cull_mode_reject_others_and_strip_rows_end_to_end():
           await KestrelCullMode.enter(root);
           assert.equal(KestrelCullMode.state.stripRows, 2);
 
+          // ── ArrowDown / ArrowUp move across strip rows (8 cols/row across 30 photos) ──
+          const S2 = KestrelCullMode.state;
+          const cards30 = S2.el.querySelectorAll('.cm-strip .cm-card');
+          assert.equal(cards30.length, 30);
+          cards30.forEach((c, idx) => { c.offsetTop = Math.floor(idx / 8) * 100; });
+          assert.equal(S2.sel.filename, cards30[0].dataset.key);
+
+          const fireKey = (key, extra = {}) => {
+            const ev = {
+              key, code: key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+              target: S2.el, preventDefault() {}, stopPropagation() {}, ...extra,
+            };
+            for (const fn of (docListeners.keydown || [])) fn(ev);
+          };
+
+          // Top row ArrowUp stays at 0
+          fireKey('ArrowUp');
+          assert.equal(S2.sel.filename, cards30[0].dataset.key);
+
+          // Move down row by row: 0 -> 8 -> 16 -> 24, then stop at bottom row
+          fireKey('ArrowDown');
+          assert.equal(S2.sel.filename, cards30[8].dataset.key);
+          fireKey('ArrowDown');
+          assert.equal(S2.sel.filename, cards30[16].dataset.key);
+          fireKey('ArrowDown');
+          assert.equal(S2.sel.filename, cards30[24].dataset.key);
+          fireKey('ArrowDown');
+          assert.equal(S2.sel.filename, cards30[24].dataset.key);
+
+          // Partial bottom row clamp: move up to row 2, right to col 7 (index 23), ArrowDown clamps to index 29
+          fireKey('ArrowUp');
+          assert.equal(S2.sel.filename, cards30[16].dataset.key);
+          for (let k = 0; k < 7; k++) fireKey('ArrowRight');
+          assert.equal(S2.sel.filename, cards30[23].dataset.key);
+          fireKey('ArrowDown');
+          assert.equal(S2.sel.filename, cards30[29].dataset.key);
+
+          // ArrowUp from index 29 returns to index 21
+          fireKey('ArrowUp');
+          assert.equal(S2.sel.filename, cards30[21].dataset.key);
+
           await KestrelCullMode.exit();
           process.stdout.write(JSON.stringify({ ok: true }));
         })().catch(e => { console.error(e); process.exit(1); });
