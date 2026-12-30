@@ -154,6 +154,8 @@ def _finished_pass(raw, number: int) -> dict:
         'accepted': int(_num(raw.get('accepted'), 0, MAX_FILES, 0)),
         'rejected': int(_num(raw.get('rejected'), 0, MAX_FILES, 0)),
         'moved': int(_num(raw.get('moved'), 0, MAX_FILES, 0)),
+        'moved_bytes': int(_num(raw.get('moved_bytes'), 0, 10**15, 0)),
+        'rejected_bytes': int(_num(raw.get('rejected_bytes'), 0, 10**15, 0)),
         'history_id': hid if _HISTORY_ID.match(hid) else '',
         'move_undone': bool(raw.get('move_undone')),
         'metadata_written': bool(raw.get('metadata_written')),

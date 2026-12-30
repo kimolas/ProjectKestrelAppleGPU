@@ -7747,7 +7747,13 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 for s in file_skipped:
                     skipped.append(s)
                     errors.append(f"{s['filename']}: {s['reason']}")
-            info(f'[reject] moved {len(moved)} file(s) (including sidecars), skipped {len(skipped)}')
+            moved_bytes = 0
+            for fn in moved:
+                try:
+                    moved_bytes += os.path.getsize(os.path.join(reject_dir, fn))
+                except OSError:
+                    pass
+            info(f'[reject] moved {len(moved)} file(s) ({moved_bytes} bytes, including sidecars), skipped {len(skipped)}')
             all_moved, success = self._requested_mains_outcome(requested_mains, moved)
             moved_requested, skipped_requested = self._requested_filename_lists(
                 requested_mains, moved, skipped
@@ -7756,6 +7762,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
                 'success': success,
                 'all_moved': all_moved,
                 'moved': len(moved),
+                'moved_bytes': int(moved_bytes),
                 'moved_filenames': moved,
                 'moved_requested': moved_requested,
                 'skipped': skipped,
@@ -7772,6 +7779,57 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         except Exception as e:
             error(f'[API] move_rejects_to_folder error: {e}')
             return {'success': False, 'error': str(e)}
+
+    def estimate_rejects_size(self, root_path: str, filenames):
+        """Estimate total on-disk bytes for ``filenames`` and their paired companions/sidecars."""
+        try:
+            root_real, err = self._validate_root_dir(root_path, context='estimate_rejects_size', require_exists=True)
+            if err:
+                return {'success': False, 'error': err, 'bytes': 0, 'files': 0}
+
+            if isinstance(filenames, list):
+                raw_filenames = filenames
+            elif isinstance(filenames, (tuple, set)):
+                raw_filenames = list(filenames)
+            elif filenames:
+                raw_filenames = [filenames]
+            else:
+                raw_filenames = []
+
+            if not raw_filenames:
+                return {'success': True, 'bytes': 0, 'files': 0}
+
+            dir_index = self._build_dir_index(root_real)
+            counted: set[str] = set()
+            total_bytes = 0
+            for raw in raw_filenames:
+                clean = self._sanitize_plain_filename(raw, context='estimate_rejects_size')
+                if not clean:
+                    continue
+                real_name = self._resolve_dir_filename(clean, dir_index, root_real)
+                if not real_name:
+                    continue
+                candidates = [real_name]
+                try:
+                    candidates.extend(self._find_companion_files(root_real, real_name, dir_index=dir_index))
+                except Exception:
+                    pass
+                for name in candidates:
+                    key = os.path.normcase(name)
+                    if key in counted:
+                        continue
+                    full = os.path.join(root_real, name)
+                    if not regular_file_in_root(full, root_real):
+                        continue
+                    try:
+                        total_bytes += os.path.getsize(full)
+                        counted.add(key)
+                    except OSError:
+                        continue
+            return {'success': True, 'bytes': int(total_bytes), 'files': len(counted)}
+        except Exception as e:
+            error(f'[API] estimate_rejects_size error: {e}')
+            return {'success': False, 'error': str(e), 'bytes': 0, 'files': 0}
 
     def write_xmp_metadata(
         self,

@@ -487,12 +487,49 @@
       return Array.from(sceneGrid.querySelectorAll('.card[data-scene-id]'));
     }
 
-    // Grid keyboard navigation: arrow keys move focus, Enter opens scene dialog
+    /** Pick the most relevant loaded folder when launching Cull mode via shortcut. */
+    function _resolveLibraryCullFolder() {
+      if (_focusedCardId) {
+        const sc = scenes.find(s => String(s.id) === String(_focusedCardId));
+        if (sc?.representative?.__rootPath) return sc.representative.__rootPath;
+      }
+      if (selectedSceneIds.size > 0) {
+        const firstId = selectedSceneIds.values().next().value;
+        const sc = scenes.find(s => String(s.id) === String(firstId));
+        if (sc?.representative?.__rootPath) return sc.representative.__rootPath;
+      }
+      if (typeof treeActivePath === 'string' && treeActivePath && rows.some(r => r.__rootPath === treeActivePath)) {
+        return treeActivePath;
+      }
+      // Prefer the first folder currently visible in the scrolled grid.
+      const mainEl = document.querySelector('main');
+      if (mainEl) {
+        const mainTop = mainEl.getBoundingClientRect().top;
+        for (const btn of sceneGrid.querySelectorAll('.folder-group .culling-assistant-btn')) {
+          const rect = btn.getBoundingClientRect();
+          if (rect.bottom >= mainTop && btn.dataset.folderPath) return btn.dataset.folderPath;
+        }
+      }
+      return scenes[0]?.representative?.__rootPath || rows[0]?.__rootPath || '';
+    }
+
+    // Grid keyboard navigation: arrow keys move focus, Enter opens scene dialog, C enters Cull mode
     function _gridKeyHandler(e) {
+      if (window.KestrelCullMode?.state?.active) return;
       if (document.querySelector('dialog[open]')) return;
-      if (selectedSceneIds.size > 0) return;
+      if (document.getElementById('tutorialOverlay')?.classList.contains('active')) return;
       const tag = (e.target.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+
+      if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat) {
+        const targetRoot = _resolveLibraryCullFolder();
+        if (!targetRoot) return;
+        e.preventDefault();
+        openCullMode(targetRoot);
+        return;
+      }
+
+      if (selectedSceneIds.size > 0) return;
 
       const isArrow = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key);
       const isEnter = e.key === 'Enter';

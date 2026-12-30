@@ -231,3 +231,38 @@ def test_undo_move_never_undoes_an_older_pass(api, folder):
     s = api.get_cull_session(str(folder))["session"]
     assert s["passes"][0]["move_undone"] is False
 
+
+def test_reject_storage_estimate_move_bytes_and_session_persistence(api, folder):
+    # Write known byte payloads + XMP sidecar for rejected photos.
+    (folder / "IMG_005.CR3").write_bytes(b"a" * 4096)
+    (folder / "IMG_005.xmp").write_bytes(b"x" * 512)
+    (folder / "IMG_006.CR3").write_bytes(b"b" * 2048)
+
+    est = api.estimate_rejects_size(str(folder), ["IMG_005.CR3", "IMG_006.CR3"])
+    assert est["success"] is True
+    assert est["bytes"] == 4096 + 512 + 2048
+    assert est["files"] == 3
+
+    mv = api.move_rejects_to_folder(str(folder), ["IMG_005.CR3", "IMG_006.CR3"])
+    assert mv["success"] is True
+    assert mv["moved_bytes"] == 4096 + 512 + 2048
+
+    session = {
+        "version": 1, "current": 1, "ended": True, "started": False,
+        "rules": {"threshold": 0.4, "min_per_scene": 1, "max_per_scene": 0, "no_bird": "reject"},
+        "cuts": {}, "confirmed": [],
+        "passes": [{
+            "finished_at": "2026-12-30T10:30:00Z",
+            "rules": {"threshold": 0.4, "min_per_scene": 1, "max_per_scene": 0, "no_bird": "reject"},
+            "decisions": {"IMG_005.CR3": "reject", "IMG_006.CR3": "reject"},
+            "accepted": 4, "rejected": 2, "moved": 2,
+            "moved_bytes": mv["moved_bytes"], "rejected_bytes": mv["moved_bytes"],
+            "history_id": "", "move_undone": False, "metadata_written": False, "moved_rows": [],
+        }],
+    }
+    assert api.save_cull_session(str(folder), session)["success"] is True
+    loaded = api.get_cull_session(str(folder))["session"]
+    assert loaded["passes"][0]["moved_bytes"] == 4096 + 512 + 2048
+    assert loaded["passes"][0]["rejected_bytes"] == 4096 + 512 + 2048
+
+

@@ -47,6 +47,9 @@
     favorites: 'favorites',
     moveRejects: T('Move rejected photos to _KESTREL_Rejects'),
     moveRejectsSub: T('Undo it any time from Culling history.'),
+    moveRejectsFrees: (size) => T('Frees {size}. Undo it any time from Culling history.', { size }),
+    storageSaved: (size) => T('{size} saved', { size }),
+    storageInRejects: (size) => T('{size} in rejects', { size }),
     writeMeta: T('Write photo metadata'),
     writeMetaSub: T('Accept / reject labels and star ratings'),
     anotherPass: T('<b>Another pass?</b> Pass {next} looks again at the {a} photos you kept, with stricter starting picks. You can also start it later.'),
@@ -114,6 +117,21 @@
   const MOVED_ROW_FIELDS = ['scene_count', 'quality', 'export_path', 'crop_path', 'capture_time', 'species'];
   let dlg = null;
   let pendingRevert = null;
+  let pendingRejectBytes = 0;
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    const digits = i === 0 ? 0 : (v >= 100 ? 0 : v >= 10 ? 1 : 2);
+    return `${v.toFixed(digits)} ${units[i]}`;
+  }
 
   // ── Session helpers ────────────────────────────────────────────────────────
 
@@ -389,10 +407,10 @@
         <p class="cmd-sub">${fill(TEXT.finishSub, { folder: folderBaseName(st.root) })}</p>
         <div class="cmd-tiles">
           <div><b class="cm-a">${c.a}</b><span>${escapeHtml(TEXT.accepted)}</span></div>
-          <div><b class="cm-r">${c.r}</b><span>${escapeHtml(TEXT.rejectedThisPass)}</span></div>
+          <div><b class="cm-r">${c.r}</b><span>${escapeHtml(TEXT.rejectedThisPass)}<span class="cm-muted" data-rej-size></span></span></div>
           <div><b class="cm-fav">${favs}</b><span>${escapeHtml(TEXT.favorites)}</span></div>
         </div>
-        <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.moveRejects)}<span class="k-row-hint">${escapeHtml(TEXT.moveRejectsSub)}</span></div>${sw('move', getSetting('cull_finish_move', true))}</div>
+        <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.moveRejects)}<span class="k-row-hint" data-move-hint>${escapeHtml(TEXT.moveRejectsSub)}</span></div>${sw('move', getSetting('cull_finish_move', true))}</div>
         <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.writeMeta)}<span class="k-row-hint">${escapeHtml(TEXT.writeMetaSub)}</span></div>${sw('meta', getSetting('cull_finish_metadata', false))}</div>
         <div class="cmd-passbox">${TEXT.anotherPass.replace('{next}', ses.current + 1).replace('{a}', c.a)}</div>
         <ul class="cmd-steps hidden"></ul>
@@ -407,7 +425,8 @@
   }
 
   function openFinish() {
-    openDialog('md', finishHtml(), (act) => {
+    pendingRejectBytes = 0;
+    const d = openDialog('md', finishHtml(), (act) => {
       if (act === 'close') closeDialog();
       else if (act === 'end' || act === 'next' || act === 'end_exit') endPass(act);
     });
@@ -421,6 +440,19 @@
       e.preventDefault();
       endPass('end_exit');
     });
+    const rejects = CM().liveRows().filter(r => r.culled === 'reject').map(r => r.filename);
+    if (rejects.length && window.pywebview?.api?.estimate_rejects_size) {
+      window.pywebview.api.estimate_rejects_size(S().root, rejects).then((res) => {
+        if (dlg !== d || !res?.success || !(res.bytes > 0)) return;
+        pendingRejectBytes = Number(res.bytes) || 0;
+        const sizeStr = formatBytes(pendingRejectBytes);
+        if (!sizeStr) return;
+        const hint = d.querySelector('[data-move-hint]');
+        if (hint) hint.textContent = TEXT.moveRejectsFrees(sizeStr);
+        const rejSize = d.querySelector('[data-rej-size]');
+        if (rejSize) rejSize.textContent = ` · ${sizeStr}`;
+      }).catch(() => {});
+    }
   }
 
   function rememberOption(key, value) {
@@ -479,8 +511,9 @@
     const all = CM().liveRows();
     const record = {
       finished_at: new Date().toISOString(), rules: { ...ses.rules },
-      decisions: {}, accepted: c.a, rejected: c.r, moved: 0, history_id: '',
-      move_undone: false, metadata_written: false, moved_rows: [],
+      decisions: {}, accepted: c.a, rejected: c.r, moved: 0,
+      moved_bytes: 0, rejected_bytes: pendingRejectBytes || 0,
+      history_id: '', move_undone: false, metadata_written: false, moved_rows: [],
     };
     for (const r of all) { const code = decisionCode(r); if (code) record.decisions[r.filename] = code; }
     try {
@@ -518,6 +551,8 @@
             return { ...kept, filename: fn, rating: getRating(r), favorite: r.favorite || '', best: r.best || '' };
           });
           record.moved = moved.length;
+          record.moved_bytes = Number(mv.moved_bytes) || 0;
+          if (record.moved_bytes > 0) record.rejected_bytes = record.moved_bytes;
           dropMovedRows(moved);
           markDirty(st.root);
           await saveCsv();
@@ -528,6 +563,14 @@
           }
           setStep(s3, mv.all_moved === false ? 'failed' : 'done');
           if (mv.all_moved === false) showToast(fill(TEXT.moveFailed, { error: (mv.skipped_requested || []).length + ' skipped' }), 6000);
+        }
+      } else if (record.rejected_bytes <= 0 && api.estimate_rejects_size) {
+        const rejects = all.filter(r => r.culled === 'reject').map(r => r.filename);
+        if (rejects.length) {
+          try {
+            const est = await api.estimate_rejects_size(st.root, rejects);
+            if (est?.success && est.bytes > 0) record.rejected_bytes = Number(est.bytes) || 0;
+          } catch (_) {}
         }
       }
     } catch (e) {
@@ -580,7 +623,16 @@
 
   function passLine(p) {
     let s = fill(TEXT.passLine, { a: p.accepted, r: p.rejected });
-    if (p.moved) s += ` · ${escapeHtml(p.move_undone ? TEXT.movedBack(p.moved) : TEXT.inRejects(p.moved))}`;
+    if (p.moved) {
+      s += ` · ${escapeHtml(p.move_undone ? TEXT.movedBack(p.moved) : TEXT.inRejects(p.moved))}`;
+      if (!p.move_undone && p.moved_bytes > 0) {
+        const sz = formatBytes(p.moved_bytes);
+        if (sz) s += ` · ${escapeHtml(TEXT.storageSaved(sz))}`;
+      }
+    } else if (p.rejected > 0 && p.rejected_bytes > 0) {
+      const sz = formatBytes(p.rejected_bytes);
+      if (sz) s += ` · ${escapeHtml(TEXT.storageInRejects(sz))}`;
+    }
     return s;
   }
 
@@ -681,6 +733,13 @@
     let detail = !p.moved ? TEXT.leftInPlace
       : p.move_undone ? escapeHtml(TEXT.movedBack(p.moved))
         : (p.on_disk === false ? escapeHtml(TEXT.movedMissing(p.moved)) : escapeHtml(TEXT.movedThere(p.moved)));
+    if (p.moved && !p.move_undone && p.moved_bytes > 0) {
+      const sz = formatBytes(p.moved_bytes);
+      if (sz) detail += ` · ${escapeHtml(TEXT.storageSaved(sz))}`;
+    } else if (!p.moved && p.rejected > 0 && p.rejected_bytes > 0) {
+      const sz = formatBytes(p.rejected_bytes);
+      if (sz) detail += ` · ${escapeHtml(TEXT.storageInRejects(sz))}`;
+    }
     detail += ` · ${p.metadata_written ? escapeHtml(TEXT.metaWritten(p.file_count ?? Object.keys(p.decisions || {}).length)) : escapeHtml(TEXT.noMeta)}`;
     const canRevert = p.on_disk !== false && (n < ses.passes.length || !ses.ended);
     return `<div class="cmd-hrow">

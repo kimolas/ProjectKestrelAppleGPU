@@ -605,8 +605,9 @@
   function buildCullingButton(folderPath) {
     const cullingBtn = document.createElement('button');
     cullingBtn.className = 'action-btn culling-assistant-btn';
+    cullingBtn.dataset.folderPath = folderPath;
     cullingBtn.innerHTML = T('{kestrelIcon} Enter Cull mode', { kestrelIcon: KestrelIcon('scissors') });
-    cullingBtn.title = T('Accept or reject every photo in this folder, scene by scene');
+    cullingBtn.title = T('Accept or reject every photo in this folder, scene by scene (Shortcut: C)');
     cullingBtn.addEventListener('click', (ev) => { ev.stopPropagation(); openCullMode(folderPath); });
     return cullingBtn;
   }
