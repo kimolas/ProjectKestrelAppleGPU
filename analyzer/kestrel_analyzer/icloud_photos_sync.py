@@ -262,6 +262,33 @@ _APPLE_CORE_DATA_EPOCH = 978307200.0
 _DEFAULT_PHOTOS_SQLITE = os.path.expanduser(
     "~/Pictures/Photos Library.photoslibrary/database/Photos.sqlite"
 )
+# macOS APFS BSD flag indicating an iCloud Drive / FileProvider evicted stub file.
+# photolibraryd's libcopyfile fails with PHPhotosErrorInvalidResource (3302) / EDEADLK
+# when given an unmaterialized SF_DATALESS file URL unless the file is hydrated first.
+_SF_DATALESS = 0x40000000
+
+
+def _is_dataless_file(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_flags", 0) & _SF_DATALESS)
+    except OSError:
+        return False
+
+
+def _materialize_if_dataless(path: str, *, force_read: bool = False) -> bool:
+    """Hydrate a macOS iCloud Drive ``SF_DATALESS`` stub before PhotoKit imports it.
+
+    Returns ``True`` if the file was dataless (or ``force_read`` was set) and read.
+    """
+    if not force_read and not _is_dataless_file(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.read(4096)
+        return True
+    except OSError:
+        return False
 
 
 class PhotoKitBackend:
@@ -272,6 +299,7 @@ class PhotoKitBackend:
         self._sqlite_verified: Optional[bool] = None
         self._resource_name_cache: Dict[str, Tuple[str, ...]] = {}
         self._cache_lock = threading.Lock()
+        self.last_import_errors: List[str] = []
 
     def _sqlite_ro_uri(self) -> str:
         return f"file:{_url_quote(self._sqlite_path, safe='/')}?mode=ro"
@@ -593,6 +621,7 @@ class PhotoKitBackend:
         favorite_paths: Set[str],
         album_name: Optional[str] = None,
     ) -> Dict[str, str]:
+        self.last_import_errors = []
         paths = [str(p) for p in file_paths if p and os.path.isfile(p)]
         if not paths:
             return {}
@@ -608,15 +637,12 @@ class PhotoKitBackend:
         album_obj = self._ensure_album_obj(album_name) if album_name else None
         imported: Dict[str, str] = {}
 
-        # Import in moderate batches (25 files) so progress is resilient and memory stays bounded.
-        batch_size = 25
-        for start in range(0, len(paths), batch_size):
-            chunk = paths[start : start + batch_size]
-            chunk_ids: Dict[str, str] = {}
+        def _run_batch(batch_paths: Sequence[str]) -> Tuple[bool, Any, Dict[str, str]]:
+            batch_ids: Dict[str, str] = {}
 
             def _import_block() -> None:
                 placeholders = []
-                for fp in chunk:
+                for fp in batch_paths:
                     req = PHAssetCreationRequest.creationRequestForAsset()
                     opts = PHAssetResourceCreationOptions.alloc().init()
                     opts.setShouldMoveFile_(False)
@@ -629,7 +655,7 @@ class PhotoKitBackend:
                         req.setFavorite_(True)
                     ph = req.placeholderForCreatedAsset()
                     if ph is not None:
-                        chunk_ids[fp] = str(ph.localIdentifier())
+                        batch_ids[fp] = str(ph.localIdentifier())
                         placeholders.append(ph)
                 if album_obj is not None and placeholders:
                     alb_req = PHAssetCollectionChangeRequest.changeRequestForAssetCollection_(
@@ -639,9 +665,38 @@ class PhotoKitBackend:
                         alb_req.addAssets_(placeholders)
 
             ok, err = lib.performChangesAndWait_error_(_import_block, None)
-            if not ok:
-                raise RuntimeError(f"Photos import failed: {err}")
-            imported.update(chunk_ids)
+            return bool(ok), err, batch_ids
+
+        # Import in moderate batches (25 files) so progress is resilient and memory stays bounded.
+        batch_size = 25
+        for start in range(0, len(paths), batch_size):
+            chunk = paths[start : start + batch_size]
+
+            # Hydrate any iCloud Drive evicted (SF_DATALESS) files in this chunk BEFORE
+            # handing URLs to photolibraryd (otherwise libcopyfile fails with error 3302).
+            dataless = [fp for fp in chunk if _is_dataless_file(fp)]
+            if dataless:
+                if len(dataless) == 1:
+                    _materialize_if_dataless(dataless[0], force_read=True)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(6, len(dataless))) as pool:
+                        list(pool.map(lambda p: _materialize_if_dataless(p, force_read=True), dataless))
+
+            ok, err, chunk_ids = _run_batch(chunk)
+            if ok:
+                imported.update(chunk_ids)
+                continue
+
+            # Batch failed: fall back to single-file import so one bad/evicted file never
+            # blocks the rest of the chunk or loses earlier chunks' localIdentifiers!
+            for fp in chunk:
+                _materialize_if_dataless(fp, force_read=True)
+                ok1, err1, one_ids = _run_batch([fp])
+                if ok1:
+                    imported.update(one_ids)
+                else:
+                    self.last_import_errors.append(f"{os.path.basename(fp)}: {err1}")
+
         return imported
 
     def set_favorites(self, local_ids: Sequence[str], favorite: bool = True) -> int:
@@ -1442,6 +1497,8 @@ def apply_icloud_sync(
                     }
                     pruned_map.pop(it["filename"], None)
                     rej_from_photos.pop(it["filename"], None)
+            for imp_err in (getattr(backend, "last_import_errors", None) or ()):
+                errors.append(f"Import failed for {imp_err}")
         except Exception as exc:
             errors.append(f"Import failed: {exc}")
 
@@ -1853,6 +1910,8 @@ def apply_icloud_sync_batch(
                         }
                         pruned_map.pop(it["filename"], None)
                         rej_from_photos.pop(it["filename"], None)
+                for imp_err in (getattr(backend, "last_import_errors", None) or ()):
+                    errors.append(f"{os.path.basename(fp)}: import failed for {imp_err}")
             except Exception as exc:
                 errors.append(f"{os.path.basename(fp)}: import failed: {exc}")
 

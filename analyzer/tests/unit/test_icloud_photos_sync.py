@@ -847,3 +847,21 @@ class TestPhotoKitSqliteFastPath:
         assert sync_mod.PhotoKitBackend._ts_near_any(None, targets, tol=6.0) is True
         assert sync_mod.PhotoKitBackend._ts_near_any(100.0, [], tol=6.0) is True
 
+    def test_materialize_if_dataless_reads_only_when_flagged_or_forced(self, tmp_path, monkeypatch):
+        f = tmp_path / "stub.jpg"
+        f.write_bytes(b"hello world")
+
+        # Normal local file (no SF_DATALESS bit) -> skipped unless force_read=True
+        assert sync_mod._is_dataless_file(str(f)) is False
+        assert sync_mod._materialize_if_dataless(str(f)) is False
+        assert sync_mod._materialize_if_dataless(str(f), force_read=True) is True
+
+        # Simulated SF_DATALESS file -> triggers read
+        class _FakeStat:
+            st_flags = sync_mod._SF_DATALESS
+
+        monkeypatch.setattr(os, "lstat", lambda _p: _FakeStat())
+        assert sync_mod._is_dataless_file(str(f)) is True
+        assert sync_mod._materialize_if_dataless(str(f)) is True
+
+
